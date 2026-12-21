@@ -5,3 +5,4 @@ client/quicklink.exe
 client/dist/
 .DS_Store
 docs/index.bleve/
+host/dist/

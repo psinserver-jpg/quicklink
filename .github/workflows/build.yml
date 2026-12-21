@@ -27,11 +27,15 @@ jobs:
             mingw-w64-ucrt-x86_64-pkgconf
             mingw-w64-ucrt-x86_64-SDL2
             mingw-w64-ucrt-x86_64-ffmpeg
+            mingw-w64-ucrt-x86_64-python
             zip
       - name: Build
         run: ./client/build-windows.sh
-      - name: Smoke test (usage 출력)
-        run: ./client/dist/quicklink.exe || test $? -eq 1
+      - name: 버전 출력
+        run: ./client/dist/quicklink.exe --version | tee /dev/stderr | grep -q QuickLink
+      - name: 연결 테스트 (자동 검색, PIN, 디코딩)
+        timeout-minutes: 3
+        run: ./client/tests/run.sh "$PWD/client/dist/quicklink.exe"
       - uses: actions/upload-artifact@v4
         with:
           name: quicklink-windows
@@ -49,16 +53,14 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Build
-        run: cd host && swift build -c release
-      - name: Package
         run: |
-          mkdir -p dist && cp host/.build/release/QuickLinkHost dist/
-          cd dist && zip ../quicklink-mac-host.zip QuickLinkHost
+          ./host/build-app.sh
+          ditto -c -k --keepParent host/dist/QuickLink.app QuickLink-mac.zip
       - uses: actions/upload-artifact@v4
         with:
           name: quicklink-mac-host
-          path: dist/
+          path: QuickLink-mac.zip
       - uses: softprops/action-gh-release@v2
         if: startsWith(github.ref, 'refs/tags/')
         with:
-          files: quicklink-mac-host.zip
+          files: QuickLink-mac.zip

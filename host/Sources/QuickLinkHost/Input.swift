@@ -5,7 +5,7 @@ import ApplicationServices
 final class InputInjector {
     private let src = CGEventSource(stateID: .hidSystemState)
     private let displayID: CGDirectDisplayID
-    private let swapCtrlCmd: Bool
+    var swapCtrlCmd: Bool
     private var flags: CGEventFlags = []
     private var buttonsDown = Set<Int>()
     private var lastClick: (button: Int, time: TimeInterval, count: Int64) = (0, 0, 0)

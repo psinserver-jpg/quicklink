@@ -17,59 +17,51 @@
 - **무압축 오디오**: LAN에서는 1.5Mbps면 충분하니 코덱 지연 없이 PCM 그대로 전송. 소리가 120ms 넘게 밀리면 버리고 최신 소리로 따라잡음
 - **게임용 상대 마우스**: 원시 입력 델타를 그대로 전송하고 CGEvent 델타 필드에도 넣음 (FPS 게임 시점 회전)
 
-## 빌드된 파일 받기
-GitHub Actions가 자동으로 빌드합니다. 저장소의 **Releases**에서 받으세요.
-- `quicklink-windows.zip`: 압축을 풀고 `quicklink.exe 192.168.x.x` 실행 (DLL 포함)
-- `quicklink-mac-host.zip`: Mac 호스트 (직접 빌드해도 됩니다. 아래 참고)
+## 연결하기
 
-새 버전 배포: `git tag v0.2.0 && git push --tags`
+[Releases](https://github.com/psinserver-jpg/quicklink/releases/latest)에서 두 파일을 받습니다.
 
-## 1. Mac (조종당하는 쪽)
+1. **Mac**: `QuickLink-mac.zip`을 풀고 `QuickLink.app`을 응용 프로그램 폴더로 옮겨 실행합니다. 안내에 따라 **화면 녹화**, **손쉬운 사용**, **로컬 네트워크** 권한을 허용합니다. 메뉴 막대의 화면 모양 아이콘에서 PIN을 볼 수 있습니다.
+2. **Windows**: `quicklink-windows.zip`을 풀고 `quicklink.exe`를 더블클릭합니다. Mac을 자동으로 찾습니다.
+3. 처음 한 번만 PIN 6자리를 입력합니다. 다음부터는 `quicklink.exe` 실행만으로 연결됩니다.
+
+Mac이 여러 대면 고르는 창이 뜹니다. 연결이 끊기거나 Mac 앱을 다시 켜면 자동으로 재연결합니다. Mac 메뉴에서 **로그인할 때 자동 실행**을 켜 두면 Mac 쪽은 더 손댈 것이 없습니다.
+
+**처음 실행할 때 막히면**
+- Mac: 서명되지 않은 앱이라 막힐 수 있습니다. 시스템 설정 → 개인정보 보호 및 보안 아래쪽의 "그래도 열기"를 누르세요. 새 버전으로 바꾸면 권한을 다시 허용해야 할 수 있습니다.
+- Windows: SmartScreen은 "추가 정보 → 실행", 방화벽 창은 "허용"을 누르세요.
+- Mac을 못 찾으면: 두 컴퓨터가 같은 공유기에 있는지 확인하세요. 공유기가 기기 간 통신을 막는 경우(게스트 Wi‑Fi 등)에는 `quicklink.exe 192.168.x.x`로 주소를 직접 지정해도 연결되지 않습니다.
+
+## 직접 빌드
+
+Mac 앱 (`host/dist/QuickLink.app`):
 
 ```bash
-cd host
-swift build -c release
-./.build/release/QuickLinkHost
+./host/build-app.sh
 ```
 
-처음 실행하면 **시스템 설정 → 개인정보 보호 및 보안**에서 실행한 터미널 앱(터미널/iTerm 등)에 두 권한을 주고 다시 실행하세요.
-- **화면 및 시스템 오디오 녹화**: 화면 캡처
-- **손쉬운 사용**: 마우스/키보드 제어
-
-실행하면 `Windows에서 접속할 주소: 192.168.x.x`가 표시됩니다.
-
-옵션:
+터미널에서 옵션을 줘서 실행: `host/.build/release/QuickLinkHost [옵션]`
 
 | 옵션 | 설명 |
 |---|---|
 | `--fps 120` | 120Hz 모니터/게임용 (기본 60) |
-| `--bitrate 60` | 화질 올리기, Mbps (기본 40, 유선 LAN이면 60~100도 가능) |
-| `--width 1920` | 송출 해상도 낮추기 (지연·대역폭 감소) |
-| `--swap-ctrl-cmd` | Windows Ctrl ↔ Mac ⌘ 교체 (Ctrl+C/V가 복사/붙여넣기로 동작) |
-| `--display 1` | 두 번째 모니터 |
+| `--bitrate 60` | 화질 올리기, Mbps (기본 40) |
+| `--width 1920` | 송출 가로 해상도 |
+| `--swap-ctrl-cmd` | Windows Ctrl ↔ Mac ⌘ 교체 (메뉴에서도 가능) |
+| `--display 1` | 다른 모니터 |
+| `--pin 123456` | 이번 실행에만 쓸 PIN |
 | `--no-audio` | 소리 전송 끄기 |
-| `--test-pattern` | 권한 없이 연결만 점검 (테스트 패턴 + 440Hz 음) |
+| `--test-pattern` | 권한 없이 연결만 점검 |
 
-## 2. Windows (조종하는 쪽)
-
-1. [MSYS2](https://www.msys2.org)를 설치하고 **MSYS2 UCRT64** 터미널을 엽니다.
-2. 이 `client` 폴더를 Windows로 복사하고 다음을 실행합니다.
+Windows 클라이언트: [MSYS2](https://www.msys2.org) **UCRT64** 터미널에서 실행합니다.
 
 ```bash
 pacman -S --needed mingw-w64-ucrt-x86_64-gcc mingw-w64-ucrt-x86_64-pkgconf mingw-w64-ucrt-x86_64-SDL2 mingw-w64-ucrt-x86_64-ffmpeg
 ```
 
 ```bash
-./build-windows.sh
+./client/build-windows.sh
 ```
-
-3. 실행합니다 (`dist` 폴더에 필요한 DLL이 함께 모여 있습니다).
-
-```bash
-dist/quicklink.exe 192.168.x.x
-```
-
-처음 실행할 때 Windows 방화벽 창이 뜨면 **개인 네트워크 허용**을 누르세요.
 
 ### 단축키 (Ctrl + Alt + Shift + …)
 | 키 | 동작 |
@@ -93,7 +85,8 @@ Win 키 → ⌘, Alt → ⌥ Option, Ctrl → Control (`--swap-ctrl-cmd`로 교�
 
 ## 현재 한계 (Parsec 대비)
 - 패킷 손실 복구는 FEC 없이 키프레임 재요청 방식이라, 손실이 잦은 Wi‑Fi에서는 순간 끊김이 생깁니다
-- 같은 LAN 전용 (인터넷 너머 연결, NAT 통과, 암호화 없음): **신뢰하는 집/사무실 네트워크에서만 사용하세요**
+- 같은 LAN 전용 (인터넷 너머 연결 없음)
+- **영상·소리·입력은 암호화되지 않습니다.** PIN은 모르는 사람의 접속을 막아 주지만, 같은 네트워크에서 통신을 엿보는 것까지 막지는 못합니다. 신뢰하는 집/사무실 네트워크에서만 사용하세요
 - 게임패드 미지원
 
 프로토콜 명세는 [PROTOCOL.md](PROTOCOL.md)에 있습니다.

@@ -3,6 +3,7 @@ import ScreenCaptureKit
 import CoreMedia
 import CoreVideo
 import IOKit.pwr_mgt
+import AppKit
 
 func log(_ s: String) {
     let f = DateFormatter(); f.dateFormat = "HH:mm:ss"
@@ -20,6 +21,7 @@ struct Options {
     var testPattern = false
     var swapCtrlCmd = false
     var audio = true
+    var pin: String?
 }
 
 func usage() -> Never {
@@ -33,6 +35,7 @@ func usage() -> Never {
       --width N          송출 가로 해상도 (기본: 디스플레이 논리 해상도)
       --display N        캡처할 디스플레이 번호 (기본 0)
       --swap-ctrl-cmd    Windows Ctrl ↔ Mac Command 교체 (Ctrl+C가 복사로 동작)
+      --pin NNNNNN       이번 실행에만 쓸 PIN
       --no-audio         소리 전송 끄기
       --test-pattern     화면 대신 테스트 패턴 + 440Hz 테스트 음 송출 (권한 없이 연결 점검용)
     """)
@@ -53,6 +56,8 @@ while !args.isEmpty {
     case "--swap-ctrl-cmd": opt.swapCtrlCmd = true
     case "--test-pattern": opt.testPattern = true
     case "--no-audio": opt.audio = false
+    case "--pin": opt.pin = next()
+    case let x where x.hasPrefix("-psn"): break
     default: usage()
     }
 }
@@ -97,6 +102,11 @@ final class Capturer: NSObject, SCStreamOutput, SCStreamDelegate {
         if let err { throw err }
     }
 
+    func stop() {
+        stream?.stopCapture { _ in }
+        stream = nil
+    }
+
     func stream(_ stream: SCStream, didOutputSampleBuffer sb: CMSampleBuffer, of type: SCStreamOutputType) {
         guard server.hasClient else { return }
         if type == .audio {
@@ -112,7 +122,8 @@ final class Capturer: NSObject, SCStreamOutput, SCStreamDelegate {
 
     func stream(_ stream: SCStream, didStopWithError error: Error) {
         log("캡처 중단: \(error.localizedDescription)")
-        exit(1)
+        self.stream = nil
+        server.disconnect()
     }
 }
 
@@ -138,6 +149,8 @@ final class TestPattern {
         timer.setEventHandler { [weak self] in self?.tick(fps: fps) }
         timer.resume()
     }
+
+    deinit { timer.cancel() }
 
     func tick(fps: Int) {
         guard server.hasClient, let pool else { return }
@@ -177,6 +190,8 @@ final class TestTone {
         timer.resume()
     }
 
+    deinit { timer.cancel() }
+
     func tick() {
         guard server.hasClient else { return }
         var pcm = [Int16](repeating: 0, count: 480 * 2)
@@ -190,149 +205,167 @@ final class TestTone {
     }
 }
 
-// MARK: - 시작
+// MARK: - 세션 (연결돼 있는 동안만 캡처·인코딩)
 
-let server: UDPServer
-do { server = try UDPServer(port: opt.port) } catch {
-    log("포트 \(opt.port)을 열 수 없습니다: \(error)"); exit(1)
-}
+struct HostError: LocalizedError { let errorDescription: String?; init(_ s: String) { errorDescription = s } }
 
-var width = 1280, height = 720
-var displayID: CGDirectDisplayID = CGMainDisplayID()
-var scDisplay: SCDisplay?
+final class Session {
+    let encoder: H264Encoder
+    let injector: InputInjector
+    private var capturer: Capturer?
+    private var pattern: TestPattern?
+    private var tone: TestTone?
 
-if !opt.testPattern {
-    let sem = DispatchSemaphore(value: 0)
-    var content: SCShareableContent?
-    var cErr: Error?
-    SCShareableContent.getExcludingDesktopWindows(false, onScreenWindowsOnly: true) { c, e in
-        content = c; cErr = e; sem.signal()
+    init(server: UDPServer, opt: Options) throws {
+        var width = opt.width > 0 ? opt.width : 1280
+        var height = width * 9 / 16
+        var displayID = CGMainDisplayID()
+        var display: SCDisplay?
+        if !opt.testPattern {
+            let sem = DispatchSemaphore(value: 0)
+            var content: SCShareableContent?
+            var err: Error?
+            SCShareableContent.getExcludingDesktopWindows(false, onScreenWindowsOnly: true) { c, e in
+                content = c; err = e; sem.signal()
+            }
+            sem.wait()
+            guard let content, !content.displays.isEmpty else {
+                throw HostError("화면을 가져오지 못했습니다: \(err?.localizedDescription ?? "디스플레이 없음")")
+            }
+            // 기본은 주 디스플레이, --display를 주면 그 번호
+            let d = opt.display > 0 ? content.displays[min(opt.display, content.displays.count - 1)]
+                : content.displays.first { $0.displayID == displayID } ?? content.displays[0]
+            display = d
+            displayID = d.displayID
+            width = opt.width > 0 ? opt.width : d.width
+            height = Int((Double(width) * Double(d.height) / Double(d.width)).rounded())
+        }
+        width &= ~1; height &= ~1
+        encoder = try H264Encoder(width: width, height: height, fps: opt.fps, bitrateMbps: opt.bitrate)
+        injector = InputInjector(displayID: displayID, swapCtrlCmd: opt.swapCtrlCmd)
+        let (w, h) = (width, height)
+        encoder.onEncoded = { data, key in
+            server.sendFrame(data, keyframe: key, width: w, height: h)
+            statLock.lock(); statBytes += data.count; statFrames += 1; statLock.unlock()
+        }
+        if let display {
+            let c = Capturer(encoder: encoder, server: server)
+            try c.start(display: display, width: width, height: height, fps: opt.fps, audio: opt.audio)
+            capturer = c
+        } else {
+            pattern = TestPattern(encoder: encoder, server: server, width: width, height: height, fps: opt.fps)
+            if opt.audio { tone = TestTone(server: server) }
+        }
+        log("송출 시작: \(width)x\(height) @ \(opt.fps)fps")
     }
-    sem.wait()
-    guard let content, !content.displays.isEmpty else {
-        log("화면 목록을 가져오지 못했습니다: \(cErr?.localizedDescription ?? "알 수 없음")")
-        log("시스템 설정 → 개인정보 보호 및 보안 → 화면 및 시스템 오디오 녹화에서 이 터미널 앱을 허용한 뒤 다시 실행하세요.")
-        exit(1)
-    }
-    for (i, d) in content.displays.enumerated() { log("디스플레이 \(i): \(d.width)x\(d.height) (id \(d.displayID))") }
-    let d = content.displays[min(opt.display, content.displays.count - 1)]
-    scDisplay = d
-    displayID = d.displayID
-    let aspect = Double(d.height) / Double(d.width)
-    width = opt.width > 0 ? opt.width : d.width
-    height = Int((Double(width) * aspect).rounded())
-} else if opt.width > 0 {
-    width = opt.width
-    height = width * 9 / 16
-}
-width &= ~1; height &= ~1
 
-let encoder: H264Encoder
-do { encoder = try H264Encoder(width: width, height: height, fps: opt.fps, bitrateMbps: opt.bitrate) } catch {
-    log("하드웨어 인코더를 만들 수 없습니다: \(error)"); exit(1)
+    func stop() { capturer?.stop() }
 }
 
-// 통계
 var statBytes = 0, statFrames = 0
 let statLock = NSLock()
 
-encoder.onEncoded = { data, key in
-    server.sendFrame(data, keyframe: key, width: width, height: height)
-    statLock.lock(); statBytes += data.count; statFrames += 1; statLock.unlock()
-}
+// MARK: - 호스트
 
-let injector = InputInjector(displayID: displayID, swapCtrlCmd: opt.swapCtrlCmd)
-let inputQueue = DispatchQueue(label: "input", qos: .userInteractive)
-server.onPacket = { type, payload in
-    if type == 0x02 { encoder.requestKeyframe(); return }
-    if type == 0x01, payload.count >= 4 {
-        let kbps = Int(get32(payload, 0))
-        if kbps > 0 { encoder.setBitrate(mbps: max(1, kbps / 1000)) }
-        return
+final class HostController {
+    let server: UDPServer
+    private let control = DispatchQueue(label: "control", qos: .userInteractive)
+    private let inputQueue = DispatchQueue(label: "input", qos: .userInteractive)
+    private let lock = NSLock()
+    private var _session: Session?
+    private var session: Session? {
+        get { lock.lock(); defer { lock.unlock() }; return _session }
+        set { lock.lock(); _session = newValue; lock.unlock() }
     }
-    if type >= 0x10 {
-        let copy = [UInt8](payload)
-        inputQueue.async { copy.withUnsafeBytes { injector.handle(type: type, $0) } }
-    }
-}
+    private(set) var clientName: String?      // 메인 스레드 전용
+    private var sleepAssertion: IOPMAssertionID = 0
+    private var timer: DispatchSourceTimer?
 
-// 디스플레이 잠자기 방지 (연결 중일 때만)
-var sleepAssertion: IOPMAssertionID = 0
-func setPreventSleep(_ on: Bool) {
-    if on && sleepAssertion == 0 {
-        IOPMAssertionCreateWithName(kIOPMAssertionTypePreventUserIdleDisplaySleep as CFString,
-                                    IOPMAssertionLevel(kIOPMAssertionLevelOn),
-                                    "QuickLink streaming" as CFString, &sleepAssertion)
-    } else if !on && sleepAssertion != 0 {
-        IOPMAssertionRelease(sleepAssertion); sleepAssertion = 0
-    }
-}
-
-server.onClientConnected = { addr in
-    log("클라이언트 연결: \(addr)")
-    encoder.requestKeyframe()
-    DispatchQueue.main.async { setPreventSleep(true) }
-}
-server.startReceiving()
-
-var capturer: Capturer?
-var pattern: TestPattern?
-var tone: TestTone?
-if let d = scDisplay {
-    if !InputInjector.isTrusted {
-        log("⚠️  손쉬운 사용 권한이 없어 마우스/키보드 입력이 동작하지 않습니다.")
-        log("   시스템 설정 → 개인정보 보호 및 보안 → 손쉬운 사용에서 이 터미널 앱을 허용한 뒤 다시 실행하세요.")
-    }
-    let c = Capturer(encoder: encoder, server: server)
-    do { try c.start(display: d, width: width, height: height, fps: opt.fps, audio: opt.audio) } catch {
-        log("화면 캡처 시작 실패: \(error.localizedDescription)")
-        log("시스템 설정 → 개인정보 보호 및 보안 → 화면 및 시스템 오디오 녹화에서 이 터미널 앱을 허용하세요.")
-        exit(1)
-    }
-    capturer = c
-} else {
-    pattern = TestPattern(encoder: encoder, server: server, width: width, height: height, fps: opt.fps)
-    if opt.audio { tone = TestTone(server: server) }
-}
-
-// 내 IP 표시
-func localIPs() -> [String] {
-    var res: [String] = []
-    var ifa: UnsafeMutablePointer<ifaddrs>?
-    guard getifaddrs(&ifa) == 0 else { return res }
-    var p = ifa
-    while let cur = p {
-        let a = cur.pointee
-        if a.ifa_addr.pointee.sa_family == UInt8(AF_INET), (a.ifa_flags & UInt32(IFF_LOOPBACK)) == 0 {
-            var host = [CChar](repeating: 0, count: Int(NI_MAXHOST))
-            getnameinfo(a.ifa_addr, socklen_t(a.ifa_addr.pointee.sa_len), &host, socklen_t(host.count), nil, 0, NI_NUMERICHOST)
-            res.append("\(String(cString: host)) (\(String(cString: a.ifa_name)))")
+    init(pin: String, hostId: [UInt8]) throws {
+        server = try UDPServer(port: opt.port, pin: pin, hostId: hostId)
+        server.onPacket = { [weak self] type, payload in
+            guard let self, let s = self.session else { return }
+            if type == 0x02 { s.encoder.requestKeyframe(); return }
+            if type == 0x01, payload.count >= 4 {
+                let kbps = Int(get32(payload, 0))
+                if kbps > 0 { s.encoder.setBitrate(mbps: max(1, kbps / 1000)) }
+                return
+            }
+            if type >= 0x10 {
+                let copy = [UInt8](payload)
+                self.inputQueue.async { copy.withUnsafeBytes { s.injector.handle(type: type, $0) } }
+            }
         }
-        p = a.ifa_next
+        server.onClientConnected = { [weak self] name in
+            log("클라이언트 연결: \(name)")
+            DispatchQueue.main.async { self?.clientName = name }
+            self?.session?.encoder.requestKeyframe()
+            self?.control.async { self?.sync() }
+        }
+        server.onClientLeft = { [weak self] in self?.control.async { self?.sync() } }
     }
-    freeifaddrs(ifa)
-    return res
+
+    func start() {
+        server.startReceiving()
+        let t = DispatchSource.makeTimerSource(queue: control)
+        t.schedule(deadline: .now() + 2, repeating: 2)
+        t.setEventHandler { [weak self] in self?.sync(); self?.logStats() }
+        t.resume()
+        timer = t
+    }
+
+    /// 연결 여부에 맞춰 세션을 켜고 끈다 (control 큐)
+    private func sync() {
+        if server.hasClient {
+            if session != nil { return }
+            do {
+                session = try Session(server: server, opt: opt)
+                if sleepAssertion == 0 {
+                    IOPMAssertionCreateWithName(kIOPMAssertionTypePreventUserIdleDisplaySleep as CFString,
+                                                IOPMAssertionLevel(kIOPMAssertionLevelOn),
+                                                "QuickLink streaming" as CFString, &sleepAssertion)
+                }
+            } catch { log("송출을 시작하지 못했습니다: \(error.localizedDescription)") }
+        } else if let s = session {
+            log("클라이언트 연결 끊김")
+            session = nil
+            s.stop()
+            inputQueue.async { s.injector.releaseAll() }
+            if sleepAssertion != 0 { IOPMAssertionRelease(sleepAssertion); sleepAssertion = 0 }
+            DispatchQueue.main.async { self.clientName = nil }
+        }
+    }
+
+    private func logStats() {
+        statLock.lock(); let b = statBytes, f = statFrames; statBytes = 0; statFrames = 0; statLock.unlock()
+        if session != nil { log(String(format: "송출 %.0f fps, %.1f Mbps", Double(f) / 2, Double(b) * 8 / 2 / 1e6)) }
+    }
+
+    func setSwap(_ on: Bool) { inputQueue.async { self.session?.injector.swapCtrlCmd = on } }
 }
 
-log("QuickLink 호스트 시작: \(width)x\(height) @ \(opt.fps)fps, \(opt.bitrate) Mbps, UDP \(opt.port), 소리 \(opt.audio ? "켜짐" : "꺼짐")\(opt.testPattern ? " [테스트 패턴]" : "")")
-for ip in localIPs() { log("  Windows에서 접속할 주소: \(ip)") }
-log("클라이언트 연결을 기다리는 중…")
+// MARK: - 시작
 
-var wasConnected = false
-let statTimer = DispatchSource.makeTimerSource(queue: .main)
-statTimer.schedule(deadline: .now() + 2, repeating: 2)
-statTimer.setEventHandler {
-    let connected = server.hasClient
-    if wasConnected && !connected {
-        log("클라이언트 연결 끊김")
-        setPreventSleep(false)
-        inputQueue.async { injector.releaseAll() }
+setvbuf(stdout, nil, _IOLBF, 0)
+var config = Config.load()
+if opt.swapCtrlCmd { config.swapCtrlCmd = true }
+opt.swapCtrlCmd = config.swapCtrlCmd
+let activePIN = opt.pin ?? config.pin
+let host: HostController
+do { host = try HostController(pin: activePIN, hostId: config.hostId) } catch {
+    log("포트 \(opt.port)을 열 수 없습니다: \(error)")
+    if Bundle.main.bundleIdentifier != nil {
+        let a = NSAlert()
+        a.messageText = "QuickLink를 시작할 수 없습니다"
+        a.informativeText = "이미 실행 중인지 메뉴 막대를 확인하세요. (UDP \(opt.port) 포트 사용 중)"
+        a.runModal()
     }
-    wasConnected = connected
-    statLock.lock(); let b = statBytes, f = statFrames; statBytes = 0; statFrames = 0; statLock.unlock()
-    if connected { log(String(format: "송출 %.0f fps, %.1f Mbps", Double(f) / 2, Double(b) * 8 / 2 / 1e6)) }
+    exit(1)
 }
-statTimer.resume()
-
 signal(SIGINT) { _ in exit(0) }
-dispatchMain()
+
+let app = NSApplication.shared
+app.setActivationPolicy(.accessory)
+let menuApp = MenuApp(host: host, pin: activePIN)
+app.delegate = menuApp
+app.run()

@@ -47,6 +47,8 @@ final class H264Encoder {
         VTCompressionSessionPrepareToEncodeFrames(s)
     }
 
+    deinit { if let s = session { VTCompressionSessionInvalidate(s) } }
+
     func setBitrate(mbps: Int) {
         guard let s = session else { return }
         VTSessionSetProperty(s, key: kVTCompressionPropertyKey_AverageBitRate, value: (mbps * 1_000_000) as CFTypeRef)
