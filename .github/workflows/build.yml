@@ -31,19 +31,23 @@ jobs:
             zip
       - name: Build
         run: ./client/build-windows.sh
-      - name: 버전 출력 (MSYS2 없는 일반 Windows 환경)
+      - name: 일반 Windows 환경에서 실행 (MSYS2 경로 없음)
         shell: pwsh
+        timeout-minutes: 2
         run: |
           $env:PATH = "C:\Windows\System32;C:\Windows"
-          $p = Start-Process client\dist\quicklink.exe -ArgumentList '--version' -Wait -PassThru -RedirectStandardOutput out.txt -RedirectStandardError err.txt
-          "exit code: $($p.ExitCode)"
-          Get-Content out.txt, err.txt
-          Get-ChildItem client\dist | Select-Object -ExpandProperty Name
+          $exe = (Resolve-Path client\dist\quicklink.exe).Path
+          $p = Start-Process $exe -ArgumentList '--version' -PassThru -RedirectStandardOutput out.txt -RedirectStandardError err.txt
+          $null = $p.Handle
+          if (-not $p.WaitForExit(20000)) {
+            Get-Process | Where-Object MainWindowTitle | Format-List Name, MainWindowTitle
+            Get-Process -Id $p.Id | Select-Object -ExpandProperty Modules | Select-Object -ExpandProperty FileName
+            $p.Kill(); Write-Error "실행이 멈췄습니다"; exit 1
+          }
+          "exit code: $($p.ExitCode)"; Get-Content out.txt, err.txt
           if ($p.ExitCode -ne 0 -or -not (Select-String -Quiet 'QuickLink' out.txt)) { exit 1 }
-      - name: 디버그
-        if: always()
-        run: pkg-config --cflags --libs sdl2; ./client/dist/quicklink.exe --version > o.txt 2>&1; echo "exit=$?"; cat o.txt; ldd client/dist/quicklink.exe | grep -i 'not found' || true
       - name: 연결 테스트 (자동 검색, PIN, 디코딩)
+        if: always()
         timeout-minutes: 3
         run: ./client/tests/run.sh "$PWD/client/dist/quicklink.exe"
       - uses: actions/upload-artifact@v4
