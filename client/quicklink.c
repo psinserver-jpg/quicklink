@@ -40,6 +40,12 @@ static const char *g_host = NULL;
 static int g_port = 47800;
 static int g_bitrate_mbps = 0; /* 0 = 호스트 기본값 */
 static int g_hw = 1;
+static int g_audio = 1;
+static SDL_AudioDeviceID g_adev = 0;
+static int g_audio_paused = 1;
+#define AUDIO_BPS (48000 * 4)                   /* 48kHz 스테레오 s16 = 초당 바이트 */
+#define AUDIO_START_BYTES (AUDIO_BPS * 30 / 1000) /* 30ms 쌓이면 재생 시작 */
+#define AUDIO_MAX_BYTES (AUDIO_BPS * 120 / 1000)  /* 120ms 넘게 밀리면 버리고 따라잡기 */
 static int g_test_frames = 0; /* >0 이면 N 프레임 디코드 후 종료 (자동 테스트용) */
 
 static sock_t g_sock;
@@ -47,7 +53,7 @@ static volatile int g_running = 1;
 static Uint32 g_ev_frame;
 
 /* ---------- 통계 ---------- */
-static SDL_atomic_t st_bytes, st_lost, st_rtt_us;
+static SDL_atomic_t st_bytes, st_lost, st_rtt_us, st_audio_pkts;
 
 static uint64_t now_us(void) {
     return SDL_GetPerformanceCounter() * 1000000ULL / SDL_GetPerformanceFrequency();
@@ -117,6 +123,27 @@ static int net_thread(void *arg) {
             uint64_t sent;
             memcpy(&sent, pkt + 1, 8);
             SDL_AtomicSet(&st_rtt_us, (int)(now_us() - sent));
+            continue;
+        }
+        if (pkt[0] == 0x81 && n > 5) { /* AUDIO: s16 스테레오 PCM */
+            SDL_AtomicAdd(&st_bytes, n);
+            SDL_AtomicAdd(&st_audio_pkts, 1);
+            if (!g_adev) continue;
+            Uint32 q = SDL_GetQueuedAudioSize(g_adev);
+            if (!g_audio_paused && q == 0) { /* 끊김 발생 → 다시 조금 쌓고 시작 */
+                SDL_PauseAudioDevice(g_adev, 1);
+                g_audio_paused = 1;
+            }
+            if (q > AUDIO_MAX_BYTES) { /* 지연이 쌓였음 → 비우고 최신 소리부터 */
+                SDL_ClearQueuedAudio(g_adev);
+                SDL_PauseAudioDevice(g_adev, 1);
+                g_audio_paused = 1;
+            }
+            SDL_QueueAudio(g_adev, pkt + 5, (Uint32)((n - 5) & ~3));
+            if (g_audio_paused && SDL_GetQueuedAudioSize(g_adev) >= AUDIO_START_BYTES) {
+                SDL_PauseAudioDevice(g_adev, 0);
+                g_audio_paused = 0;
+            }
             continue;
         }
         if (pkt[0] != 0x80 || n < HDR_SIZE) continue;
@@ -252,14 +279,15 @@ static void update_title(SDL_Window *win, int vw, int vh, double fps, double mbp
                          double lat_ms, int lost) {
     char t[256];
     snprintf(t, sizeof(t),
-             "QuickLink — %dx%d | %.0f fps | %.1f Mbps | 디코드 %.1fms | 수신→화면 %.1fms | RTT %.1fms | 손실 %d | %s",
-             vw, vh, fps, mbps, dec_ms, lat_ms, SDL_AtomicGet(&st_rtt_us) / 1000.0, lost,
+             "QuickLink — %dx%d | %.0f fps | %.1f Mbps | 디코드 %.1fms | 수신→화면 %.1fms | RTT %.1fms | 소리 %dms | 손실 %d | %s",
+             vw, vh, fps, mbps, dec_ms, lat_ms, SDL_AtomicGet(&st_rtt_us) / 1000.0,
+             g_adev ? (int)(SDL_GetQueuedAudioSize(g_adev) * 1000 / AUDIO_BPS) : 0, lost,
              g_relative ? "마우스 잠금 (Ctrl+Alt+Shift+M 해제)" : "Ctrl+Alt+Shift+M: 게임용 마우스 잠금");
     SDL_SetWindowTitle(win, t);
 }
 
 static void usage(void) {
-    printf("사용법: quicklink <맥 IP 주소> [--port N] [--bitrate Mbps] [--no-hw]\n\n"
+    printf("사용법: quicklink <맥 IP 주소> [--port N] [--bitrate Mbps] [--no-hw] [--no-audio]\n\n"
            "단축키 (Ctrl+Alt+Shift + …)\n"
            "  M  게임용 마우스 잠금 (상대 이동, 커서 숨김) 켜기/끄기\n"
            "  F  전체화면 켜기/끄기\n"
@@ -271,6 +299,7 @@ int main(int argc, char **argv) {
         if (!strcmp(argv[i], "--port") && i + 1 < argc) g_port = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--bitrate") && i + 1 < argc) g_bitrate_mbps = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--no-hw")) g_hw = 0;
+        else if (!strcmp(argv[i], "--no-audio")) g_audio = 0;
         else if (!strcmp(argv[i], "--test-frames") && i + 1 < argc) g_test_frames = atoi(argv[++i]);
         else if (argv[i][0] != '-') g_host = argv[i];
         else { usage(); return 1; }
@@ -325,6 +354,17 @@ int main(int argc, char **argv) {
         return 1;
     }
     g_ev_frame = SDL_RegisterEvents(1);
+    if (g_audio && SDL_InitSubSystem(SDL_INIT_AUDIO) == 0) {
+        SDL_AudioSpec want, have;
+        SDL_zero(want);
+        want.freq = 48000;
+        want.format = AUDIO_S16LSB;
+        want.channels = 2;
+        want.samples = 256; /* 5.3ms 장치 버퍼 */
+        g_adev = SDL_OpenAudioDevice(NULL, 0, &want, &have, 0);
+        if (g_adev) printf("오디오: %s, 버퍼 %d샘플\n", SDL_GetCurrentAudioDriver(), have.samples);
+        else fprintf(stderr, "오디오 장치를 열 수 없습니다: %s\n", SDL_GetError());
+    }
     SDL_Window *win = SDL_CreateWindow("QuickLink — 연결 중…", SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED,
                                        1280, 800, SDL_WINDOW_RESIZABLE | SDL_WINDOW_ALLOW_HIGHDPI);
     SDL_Renderer *ren = SDL_CreateRenderer(win, -1, SDL_RENDERER_ACCELERATED);
@@ -494,8 +534,9 @@ int main(int argc, char **argv) {
             double lat_ms = stat_frames ? lat_acc / stat_frames : 0;
             update_title(win, vid_w, vid_h, fps, mbps, dec_ms, lat_ms, lost);
             if (g_test_frames)
-                printf("[통계] %.0f fps, %.1f Mbps, 디코드 %.2fms, 수신→화면 %.2fms, RTT %.2fms, 손실 %d\n", fps, mbps,
-                       dec_ms, lat_ms, SDL_AtomicGet(&st_rtt_us) / 1000.0, lost);
+                printf("[통계] %.0f fps, %.1f Mbps, 디코드 %.2fms, 수신→화면 %.2fms, RTT %.2fms, 오디오 %d패킷/s, 손실 %d\n",
+                       fps, mbps, dec_ms, lat_ms, SDL_AtomicGet(&st_rtt_us) / 1000.0, SDL_AtomicSet(&st_audio_pkts, 0),
+                       lost);
             dec_acc = lat_acc = 0;
             stat_frames = 0;
             stat_t0 = t;
@@ -508,6 +549,7 @@ int main(int argc, char **argv) {
 
     release_all_keys();
     SDL_WaitThread(nt, NULL);
+    if (g_adev) SDL_CloseAudioDevice(g_adev);
     CLOSESOCK(g_sock);
     SDL_Quit();
     return 0;

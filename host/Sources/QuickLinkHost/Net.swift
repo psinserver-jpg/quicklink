@@ -114,6 +114,37 @@ final class UDPServer {
         }
     }
 
+    private var audioSeq: UInt32 = 0
+    static let audioFramesPerPacket = 240   // 5ms @ 48kHz, 960바이트
+
+    /// 48kHz 스테레오 s16 인터리브 PCM을 5ms 단위 패킷으로 보낸다.
+    func sendAudio(_ pcm: [Int16]) {
+        lock.lock(); guard var c = client else { lock.unlock(); return }; lock.unlock()
+        let frames = pcm.count / 2
+        var off = 0
+        var pkt = [UInt8](repeating: 0, count: 5 + Self.audioFramesPerPacket * 4)
+        pkt[0] = 0x81
+        pcm.withUnsafeBytes { src in
+            while off < frames {
+                let n = min(Self.audioFramesPerPacket, frames - off)
+                audioSeq &+= 1
+                put32(&pkt, 1, audioSeq)
+                pkt.withUnsafeMutableBytes { dst in
+                    _ = memcpy(dst.baseAddress! + 5, src.baseAddress! + off * 4, n * 4)
+                }
+                let total = 5 + n * 4
+                _ = pkt.withUnsafeBytes { b in
+                    withUnsafePointer(to: &c) {
+                        $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                            sendto(fd, b.baseAddress, total, 0, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+                        }
+                    }
+                }
+                off += n
+            }
+        }
+    }
+
     /// 인코딩된 프레임 하나를 MTU 이하 청크로 쪼개 보낸다.
     func sendFrame(_ data: Data, keyframe: Bool, width: Int, height: Int) {
         lock.lock(); guard var c = client else { lock.unlock(); return }; lock.unlock()

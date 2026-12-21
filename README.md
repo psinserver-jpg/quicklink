@@ -5,6 +5,7 @@
         → UDP (청크 분할, 키프레임은 손실 시에만)  ──LAN──▶
 [Windows] 재조립 → D3D11VA 하드웨어 디코딩 → SDL2 D3D11 렌더 (VSync 끔)
         ◀── 마우스/키보드 UDP ── CGEvent 주입
+[Mac] 시스템 오디오 (ScreenCaptureKit) → 무압축 PCM 5ms 패킷 ──▶ [Windows] 30ms 버퍼로 재생
 ```
 
 ## 지연을 줄이기 위해 한 것
@@ -13,6 +14,7 @@
 - **키프레임은 요청할 때만**: 주기적 I프레임이 만드는 순간 지연과 비트레이트 폭증 제거. 패킷 손실 시 클라이언트가 즉시 요청
 - **VideoToolbox 저지연 레이트 컨트롤**(`EnableLowLatencyRateControl`)
 - **DSCP EF 태그**: Wi‑Fi에서 음성/영상 우선 큐 사용
+- **무압축 오디오**: LAN에서는 1.5Mbps면 충분하니 코덱 지연 없이 PCM 그대로 전송. 소리가 120ms 넘게 밀리면 버리고 최신 소리로 따라잡음
 - **게임용 상대 마우스**: 원시 입력 델타를 그대로 전송하고 CGEvent 델타 필드에도 넣음 (FPS 게임 시점 회전)
 
 ## 빌드된 파일 받기
@@ -45,7 +47,8 @@ swift build -c release
 | `--width 1920` | 송출 해상도 낮추기 (지연·대역폭 감소) |
 | `--swap-ctrl-cmd` | Windows Ctrl ↔ Mac ⌘ 교체 (Ctrl+C/V가 복사/붙여넣기로 동작) |
 | `--display 1` | 두 번째 모니터 |
-| `--test-pattern` | 권한 없이 연결만 점검 |
+| `--no-audio` | 소리 전송 끄기 |
+| `--test-pattern` | 권한 없이 연결만 점검 (테스트 패턴 + 440Hz 음) |
 
 ## 2. Windows (조종하는 쪽)
 
@@ -75,7 +78,9 @@ dist/quicklink.exe 192.168.x.x
 | **F** | 전체화면 |
 | **Q** | 종료 |
 
-창 제목 표시줄에 fps, 비트레이트, 디코드 시간, 수신→화면 시간, RTT, 손실 수가 실시간으로 나옵니다.
+소리는 기본으로 켜져 있습니다. 끄려면 `--no-audio`를 붙이세요. Mac 스피커에서도 소리가 그대로 나니, 필요하면 Mac 쪽 볼륨을 줄이세요.
+
+창 제목 표시줄에 fps, 비트레이트, 디코드 시간, 수신→화면 시간, RTT, 소리 버퍼(ms), 손실 수가 실시간으로 나옵니다.
 
 ### 키 매핑
 Win 키 → ⌘, Alt → ⌥ Option, Ctrl → Control (`--swap-ctrl-cmd`로 교체 가능). 한/영 키는 Mac의 한/영 전환 키로 보냅니다. 전환이 안 되면 Mac 입력 소스 설정에서 Caps Lock 전환을 쓰세요.
@@ -87,7 +92,6 @@ Win 키 → ⌘, Alt → ⌥ Option, Ctrl → Control (`--swap-ctrl-cmd`로 교�
 - Windows 클라이언트는 전체화면(Ctrl+Alt+Shift+F)이 창 모드보다 DWM 합성 지연이 적습니다
 
 ## 현재 한계 (Parsec 대비)
-- 오디오 전송 없음
 - 패킷 손실 복구는 FEC 없이 키프레임 재요청 방식이라, 손실이 잦은 Wi‑Fi에서는 순간 끊김이 생깁니다
 - 같은 LAN 전용 (인터넷 너머 연결, NAT 통과, 암호화 없음): **신뢰하는 집/사무실 네트워크에서만 사용하세요**
 - 게임패드 미지원

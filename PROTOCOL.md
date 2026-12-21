@@ -18,6 +18,7 @@
 | type | 이름 | 내용 |
 |---|---|---|
 | 0x80 | VIDEO | `u32 frameId, u16 chunkIdx, u16 chunkCount, u8 flags(1=keyframe), u16 width, u16 height` + payload(≤1180B) |
+| 0x81 | AUDIO | `u32 seq` + 48kHz 스테레오 s16 인터리브 PCM (패킷당 최대 240프레임 = 5ms) |
 | 0x83 | PONG | PING의 `u64` 그대로 |
 
 비디오 payload를 프레임별로 이어 붙이면 H.264 Annex-B 액세스 유닛이 된다(키프레임에는 SPS/PPS 포함).

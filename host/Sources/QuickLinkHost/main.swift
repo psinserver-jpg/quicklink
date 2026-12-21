@@ -19,6 +19,7 @@ struct Options {
     var display = 0
     var testPattern = false
     var swapCtrlCmd = false
+    var audio = true
 }
 
 func usage() -> Never {
@@ -32,7 +33,8 @@ func usage() -> Never {
       --width N          송출 가로 해상도 (기본: 디스플레이 논리 해상도)
       --display N        캡처할 디스플레이 번호 (기본 0)
       --swap-ctrl-cmd    Windows Ctrl ↔ Mac Command 교체 (Ctrl+C가 복사로 동작)
-      --test-pattern     화면 대신 테스트 패턴 송출 (권한 없이 연결 점검용)
+      --no-audio         소리 전송 끄기
+      --test-pattern     화면 대신 테스트 패턴 + 440Hz 테스트 음 송출 (권한 없이 연결 점검용)
     """)
     exit(0)
 }
@@ -50,6 +52,7 @@ while !args.isEmpty {
     case "--display": opt.display = Int(next()) ?? 0
     case "--swap-ctrl-cmd": opt.swapCtrlCmd = true
     case "--test-pattern": opt.testPattern = true
+    case "--no-audio": opt.audio = false
     default: usage()
     }
 }
@@ -66,7 +69,7 @@ final class Capturer: NSObject, SCStreamOutput, SCStreamDelegate {
         self.server = server
     }
 
-    func start(display: SCDisplay, width: Int, height: Int, fps: Int) throws {
+    func start(display: SCDisplay, width: Int, height: Int, fps: Int, audio: Bool) throws {
         let filter = SCContentFilter(display: display, excludingWindows: [])
         let cfg = SCStreamConfiguration()
         cfg.width = width
@@ -75,10 +78,17 @@ final class Capturer: NSObject, SCStreamOutput, SCStreamDelegate {
         cfg.pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange   // 인코더가 바로 먹는 NV12
         cfg.queueDepth = 3
         cfg.showsCursor = true
-        cfg.capturesAudio = false
+        cfg.capturesAudio = audio
+        cfg.sampleRate = 48000
+        cfg.channelCount = 2
+        cfg.excludesCurrentProcessAudio = true
         let s = SCStream(filter: filter, configuration: cfg, delegate: self)
         try s.addStreamOutput(self, type: .screen,
                               sampleHandlerQueue: DispatchQueue(label: "capture", qos: .userInteractive))
+        if audio {
+            try s.addStreamOutput(self, type: .audio,
+                                  sampleHandlerQueue: DispatchQueue(label: "audio", qos: .userInteractive))
+        }
         stream = s
         let sem = DispatchSemaphore(value: 0)
         var err: Error?
@@ -88,7 +98,12 @@ final class Capturer: NSObject, SCStreamOutput, SCStreamDelegate {
     }
 
     func stream(_ stream: SCStream, didOutputSampleBuffer sb: CMSampleBuffer, of type: SCStreamOutputType) {
-        guard type == .screen, server.hasClient else { return }
+        guard server.hasClient else { return }
+        if type == .audio {
+            if let pcm = AudioConvert.pcm16(from: sb) { server.sendAudio(pcm) }
+            return
+        }
+        guard type == .screen else { return }
         guard let atts = CMSampleBufferGetSampleAttachmentsArray(sb, createIfNecessary: false) as? [[SCStreamFrameInfo: Any]],
               let raw = atts.first?[.status] as? Int, SCFrameStatus(rawValue: raw) == .complete,
               let pb = CMSampleBufferGetImageBuffer(sb) else { return }
@@ -146,6 +161,32 @@ final class TestPattern {
         memset(uv, 128, uvs * CVPixelBufferGetHeightOfPlane(pb, 1))
         CVPixelBufferUnlockBaseAddress(pb, [])
         encoder.encode(pb, pts: CMTime(value: CMTimeValue(n), timescale: CMTimeScale(fps)))
+    }
+}
+
+/// 테스트용 440Hz 음 (10ms마다 480프레임)
+final class TestTone {
+    let server: UDPServer
+    let timer = DispatchSource.makeTimerSource(queue: DispatchQueue(label: "tone", qos: .userInteractive))
+    var phase = 0.0
+
+    init(server: UDPServer) {
+        self.server = server
+        timer.schedule(deadline: .now(), repeating: 0.010, leeway: .microseconds(500))
+        timer.setEventHandler { [weak self] in self?.tick() }
+        timer.resume()
+    }
+
+    func tick() {
+        guard server.hasClient else { return }
+        var pcm = [Int16](repeating: 0, count: 480 * 2)
+        for i in 0..<480 {
+            let v = Int16(sin(phase) * 6000)
+            pcm[i * 2] = v; pcm[i * 2 + 1] = v
+            phase += 2 * .pi * 440 / 48000
+        }
+        phase = phase.truncatingRemainder(dividingBy: 2 * .pi)
+        server.sendAudio(pcm)
     }
 }
 
@@ -236,13 +277,14 @@ server.startReceiving()
 
 var capturer: Capturer?
 var pattern: TestPattern?
+var tone: TestTone?
 if let d = scDisplay {
     if !InputInjector.isTrusted {
         log("⚠️  손쉬운 사용 권한이 없어 마우스/키보드 입력이 동작하지 않습니다.")
         log("   시스템 설정 → 개인정보 보호 및 보안 → 손쉬운 사용에서 이 터미널 앱을 허용한 뒤 다시 실행하세요.")
     }
     let c = Capturer(encoder: encoder, server: server)
-    do { try c.start(display: d, width: width, height: height, fps: opt.fps) } catch {
+    do { try c.start(display: d, width: width, height: height, fps: opt.fps, audio: opt.audio) } catch {
         log("화면 캡처 시작 실패: \(error.localizedDescription)")
         log("시스템 설정 → 개인정보 보호 및 보안 → 화면 및 시스템 오디오 녹화에서 이 터미널 앱을 허용하세요.")
         exit(1)
@@ -250,6 +292,7 @@ if let d = scDisplay {
     capturer = c
 } else {
     pattern = TestPattern(encoder: encoder, server: server, width: width, height: height, fps: opt.fps)
+    if opt.audio { tone = TestTone(server: server) }
 }
 
 // 내 IP 표시
@@ -271,7 +314,7 @@ func localIPs() -> [String] {
     return res
 }
 
-log("QuickLink 호스트 시작: \(width)x\(height) @ \(opt.fps)fps, \(opt.bitrate) Mbps, UDP \(opt.port)\(opt.testPattern ? " [테스트 패턴]" : "")")
+log("QuickLink 호스트 시작: \(width)x\(height) @ \(opt.fps)fps, \(opt.bitrate) Mbps, UDP \(opt.port), 소리 \(opt.audio ? "켜짐" : "꺼짐")\(opt.testPattern ? " [테스트 패턴]" : "")")
 for ip in localIPs() { log("  Windows에서 접속할 주소: \(ip)") }
 log("클라이언트 연결을 기다리는 중…")
 
