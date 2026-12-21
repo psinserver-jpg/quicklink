@@ -1,0 +1,64 @@
+name: build
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  windows-client:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: msys2 {0}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          update: true
+          install: >-
+            mingw-w64-ucrt-x86_64-gcc
+            mingw-w64-ucrt-x86_64-pkgconf
+            mingw-w64-ucrt-x86_64-SDL2
+            mingw-w64-ucrt-x86_64-ffmpeg
+            zip
+      - name: Build
+        run: ./client/build-windows.sh
+      - name: Smoke test (usage 출력)
+        run: ./client/dist/quicklink.exe || test $? -eq 1
+      - uses: actions/upload-artifact@v4
+        with:
+          name: quicklink-windows
+          path: client/dist/
+      - name: Zip for release
+        if: startsWith(github.ref, 'refs/tags/')
+        run: cd client/dist && zip -r ../../quicklink-windows.zip .
+      - uses: softprops/action-gh-release@v2
+        if: startsWith(github.ref, 'refs/tags/')
+        with:
+          files: quicklink-windows.zip
+
+  mac-host:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build
+        run: cd host && swift build -c release
+      - name: Package
+        run: |
+          mkdir -p dist && cp host/.build/release/QuickLinkHost dist/
+          cd dist && zip ../quicklink-mac-host.zip QuickLinkHost
+      - uses: actions/upload-artifact@v4
+        with:
+          name: quicklink-mac-host
+          path: dist/
+      - uses: softprops/action-gh-release@v2
+        if: startsWith(github.ref, 'refs/tags/')
+        with:
+          files: quicklink-mac-host.zip

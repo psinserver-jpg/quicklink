@@ -1,0 +1,7 @@
+.build/
+.swiftpm/
+client/quicklink
+client/quicklink.exe
+client/dist/
+.DS_Store
+docs/index.bleve/
