@@ -48,8 +48,8 @@ impl Stats {
         let (sec, n) = ((now - self.last) as f64 / 1e6, self.frames.max(1) as f64);
         self.total.sort();
         let pick = |q: usize| self.total.get(self.total.len() * q / 100).map_or(0.0, |v| *v as f64 / 1000.0);
-        let s = format!("{:.0}fps {:.1}Mbps | 지연 {:.1}ms (최악 {:.1}) | 해독 {:.1}ms | 수신→표시 {:.1}ms | 왕복 {:.1}ms | 소리 {}ms | 재요청 {} 손실 {}",
-            self.frames as f64 / sec, c.bytes.swap(0, Relaxed) as f64 * 8.0 / sec / 1e6, pick(50), pick(99),
+        let s = format!("{:.0}fps {:.1}/{:.0}Mbps | 지연 {:.1}ms (최악 {:.1}) | 해독 {:.1}ms | 수신→표시 {:.1}ms | 왕복 {:.1}ms | 소리 {}ms | 재요청 {} 손실 {}",
+            self.frames as f64 / sec, c.bytes.swap(0, Relaxed) as f64 * 8.0 / sec / 1e6, c.kbps.load(Relaxed) as f64 / 1e3, pick(50), pick(99),
             self.decode as f64 / n / 1000.0, self.shown as f64 / n / 1000.0, c.rtt_us.load(Relaxed) as f64 / 1000.0,
             c.audio_ms(), c.nacks.load(Relaxed), c.lost());
         *self = Self { last: now, ..Default::default() };

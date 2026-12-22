@@ -132,13 +132,28 @@ pub struct Assembler {
     asked: BTreeMap<u32, u64>,
     pub lost: u64,
     pub recovered: u64,
+    /// 왕복 시간. 재요청과 포기 시점을 여기에 맞춘다.
+    pub rtt_us: u64,
+    /// 받은 조각 수와 빠져서 처음 요청한 조각 수(회선 상태 판단용)
+    pub arrived: u64,
+    pub missed: u64,
 }
 
 const NACK_AGAIN_US: u64 = 6_000;
 const TAIL_US: u64 = 3_000;
 const GIVE_UP_US: u64 = 60_000;
+/// 조각이 계속 오고 있어도 이보다 오래 걸리면 새로 시작한다
+const GIVE_UP_MAX_US: u64 = 1_500_000;
 
 impl Assembler {
+    /// 요청에 대한 답이 올 수 있는 시간
+    fn again(&self) -> u64 { NACK_AGAIN_US.max(self.rtt_us * 5 / 4 + 3_000) }
+    fn tail(&self) -> u64 { TAIL_US.max(self.rtt_us / 2) }
+    /// `since`부터 기다린 프레임을 포기할지. 조각이 들어오는 동안은 기다린다.
+    fn hopeless(&self, since: u64, last: u64, now: u64) -> bool {
+        let quiet = GIVE_UP_US / 2 + self.rtt_us * 2;
+        now - since > GIVE_UP_MAX_US || now - since > GIVE_UP_US + self.rtt_us * 3 && now.saturating_sub(last) > quiet
+    }
     /// VIDEO 패킷 하나를 넣는다.
     pub fn push(&mut self, p: &[u8], now: u64) {
         if p.len() <= VIDEO_HDR { return }
@@ -169,6 +184,7 @@ impl Assembler {
         });
         if e.got.len() != count || e.got[idx] { return }
         e.got[idx] = true;
+        self.arrived += 1;
         e.left -= 1;
         e.last_us = now;
         if idx < e.highest { self.recovered += 1 }
@@ -207,27 +223,30 @@ impl Assembler {
     /// (다시 요청할 조각들, 키프레임이 필요한지)
     pub fn missing(&mut self, now: u64) -> (Vec<(u32, Vec<u16>)>, bool) {
         let mut out = vec![];
+        let (again, tail) = (self.again(), self.tail());
         let Some((&newest, _)) = self.parts.last_key_value() else { return (out, false) };
         let Some(next) = self.next else {
             // 시작 직후: 첫 키프레임이 다 모이기를 기다리되, 오래 걸리면 새로 요청
-            let stuck = self.parts.values().all(|p| now - p.first_us > GIVE_UP_US);
+            let stuck = self.parts.values().all(|p| self.hopeless(p.first_us, p.last_us, now));
             if stuck { self.parts.clear() }
-            for (id, p) in self.parts.iter_mut().filter(|(_, p)| p.key) { nack_part(*id, p, newest, now, &mut out) }
+            for (id, p) in self.parts.iter_mut().filter(|(_, p)| p.key) { self.missed += nack_part(*id, p, newest, now, again, tail, &mut out) }
             return (out, stuck);
         };
         if self.stalled_us == 0 { self.stalled_us = now }
-        if now - self.stalled_us > GIVE_UP_US {
+        let last = self.parts.get(&next).map_or(0, |p| p.last_us);
+        if self.hopeless(self.stalled_us, last, now) {
             self.lost += 1;
             self.reset();
             return (vec![], true);
         }
         for id in next..=newest {
             match self.parts.get_mut(&id) {
-                Some(p) => nack_part(id, p, newest, now, &mut out),
+                Some(p) => self.missed += nack_part(id, p, newest, now, again, tail, &mut out),
                 None => {
                     // 조각이 하나도 오지 않은 프레임: 자리를 만들지 않고 전체를 요청
                     let at = self.asked.entry(id).or_insert(0);
-                    if *at == 0 || now - *at >= NACK_AGAIN_US { *at = now; out.push((id, vec![ALL_CHUNKS])) }
+                    if *at == 0 { self.missed += 1 }
+                    if *at == 0 || now - *at >= again { *at = now; out.push((id, vec![ALL_CHUNKS])) }
                 }
             }
         }
@@ -235,14 +254,17 @@ impl Assembler {
     }
 }
 
-fn nack_part(id: u32, p: &mut Partial, newest: u32, now: u64, out: &mut Vec<(u32, Vec<u16>)>) {
-    if p.left == 0 || now - p.nack_us < NACK_AGAIN_US { return }
+/// 빠진 조각을 요청 목록에 넣고, 처음 요청한 조각 수를 돌려준다.
+fn nack_part(id: u32, p: &mut Partial, newest: u32, now: u64, again: u64, tail: u64, out: &mut Vec<(u32, Vec<u16>)>) -> u64 {
+    if p.left == 0 || p.nack_us != 0 && now - p.nack_us < again { return 0 }
     // 뒤쪽 조각이 이미 왔거나, 다음 프레임이 왔거나, 잠시 조용하면 빠진 것으로 본다
-    let end = if id < newest || now - p.last_us > TAIL_US { p.got.len() } else { p.highest };
+    let end = if id < newest || now - p.last_us > tail { p.got.len() } else { p.highest };
     let v: Vec<u16> = p.got[..end].iter().enumerate().filter(|(_, g)| !**g).map(|(i, _)| i as u16).take(600).collect();
-    if v.is_empty() { return }
+    if v.is_empty() { return 0 }
+    let first = if p.nack_us == 0 { v.len() as u64 } else { 0 };
     p.nack_us = now;
     out.push((id, v));
+    first
 }
 
 pub fn nack_packet(id: u32, idx: &[u16]) -> Vec<u8> {
@@ -348,6 +370,30 @@ mod tests {
         assert!(a.pop(100_100).is_none(), "키프레임 전에는 해독하지 않는다");
         a.push(&packets(&enc(10, true, 0), 5)[0], 100_200);
         assert!(a.pop(100_200).unwrap().key);
+    }
+
+    #[test]
+    fn 느린_회선에서는_천천히_오는_키프레임을_버리지_않는다() {
+        let k = enc(CHUNK * 60, true, 0);
+        let mut a = Assembler { rtt_us: 10_000, ..Default::default() };
+        for (i, p) in packets(&k, 1).iter().enumerate() {
+            let now = 1_000 + i as u64 * 4_000; // 다 오는 데 240ms
+            a.push(p, now);
+            let (m, idr) = a.missing(now);
+            assert!(m.is_empty() && !idr, "{i}: {m:?} {idr}");
+        }
+        assert_eq!(a.pop(300_000).unwrap().data, k.data);
+    }
+
+    #[test]
+    fn 답이_올_시간이_지나기_전에는_다시_요청하지_않는다() {
+        let mut a = Assembler { rtt_us: 40_000, ..Default::default() };
+        a.push(&packets(&enc(10, true, 0), 1)[0], 0);
+        a.pop(0).unwrap();
+        a.push(&packets(&enc(10, false, 0), 3)[0], 10_000);
+        assert_eq!(a.missing(10_000).0.len(), 1);
+        assert!(a.missing(45_000).0.is_empty());
+        assert_eq!(a.missing(70_000).0.len(), 1);
     }
 
     #[test]

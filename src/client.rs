@@ -2,10 +2,11 @@
 use crate::audio::Player;
 use crate::host::socket;
 use crate::proto::*;
+use crate::rate::{Rate, WINDOW_US, Window};
 use anyhow::Result;
 use std::collections::VecDeque;
 use std::net::{Ipv4Addr, SocketAddr, UdpSocket};
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
@@ -15,7 +16,12 @@ pub enum State { Connecting, Connected, WrongPin, Locked, Ended }
 pub struct Client {
     pub sock: UdpSocket,
     pin: String,
-    pub kbps: u32,
+    /// 회선에 맞춰 조절하는 목표 화질
+    pub kbps: AtomicU32,
+    max_kbps: u32,
+    video_bytes: AtomicU64,
+    /// 이번 구간에서 가장 짧은 왕복 시간
+    rtt_low: AtomicU64,
     pub fps: u16,
     audio: Option<Player>,
     state: Mutex<(State, u64)>, // (상태, 마지막으로 무언가 받은 시각)
@@ -38,7 +44,7 @@ impl Client {
         sock.connect(addr)?;
         sock.set_read_timeout(Some(Duration::from_millis(200)))?;
         let c = Arc::new(Self {
-            sock, pin, kbps, fps,
+            sock, pin, kbps: Rate::new(kbps).kbps.into(), max_kbps: kbps, video_bytes: 0.into(), rtt_low: u64::MAX.into(), fps,
             audio: audio.then(Player::start),
             state: Mutex::new((State::Connecting, now_us())),
             nonce: Mutex::new(random()),
@@ -63,7 +69,7 @@ impl Client {
 
     pub fn request_key(&self) {
         let now = now_us();
-        if now - self.idr_us.load(Relaxed) > 50_000 {
+        if now - self.idr_us.load(Relaxed) > 50_000 + self.rtt_us.load(Relaxed) * 2 {
             self.idr_us.store(now, Relaxed);
             let _ = self.sock.send(&[REQ_IDR]);
         }
@@ -105,6 +111,7 @@ impl Client {
             match p[0] {
                 VIDEO => {
                     self.bytes.fetch_add(n as u64, Relaxed);
+                    self.video_bytes.fetch_add(n as u64, Relaxed);
                     let mut a = self.asm.lock().unwrap();
                     a.push(p, now);
                     self.drain(&mut a, now);
@@ -119,10 +126,15 @@ impl Client {
                     let rtt = now - sent;
                     let mut q = self.pings.lock().unwrap();
                     q.push_back((rtt, host as i64 - (sent + rtt / 2) as i64));
-                    if q.len() > 20 { q.pop_front(); }
+                    if q.len() > 40 { q.pop_front(); }
                     // 가장 빨리 돌아온 응답이 시계 차이를 가장 정확히 알려 준다
                     self.clock_offset.store(q.iter().min().unwrap().1, Relaxed);
                     self.rtt_us.store(rtt, Relaxed);
+                    self.rtt_low.fetch_min(rtt, Relaxed);
+                    drop(q);
+                    // 튀는 값에 흔들리지 않게 천천히 따라간다
+                    let mut a = self.asm.lock().unwrap();
+                    a.rtt_us = if a.rtt_us == 0 { rtt } else { (a.rtt_us * 3 + rtt) / 4 };
                 }
                 CHALLENGE if n >= 41 && p[1..17] == *self.nonce.lock().unwrap() => {
                     let mut r = vec![AUTH];
@@ -167,7 +179,7 @@ impl Client {
 
     fn hello(&self) {
         let mut p = vec![HELLO];
-        p.extend(self.kbps.to_le_bytes());
+        p.extend(self.kbps.load(Relaxed).to_le_bytes());
         p.extend(self.fps.to_le_bytes());
         p.push(self.audio.is_some() as u8);
         let _ = self.sock.send(&p);
@@ -175,6 +187,7 @@ impl Client {
 
     fn tick_loop(&self) {
         let (mut t_hello, mut t_ping, mut t_auth) = (0, 0, 0);
+        let (mut rate, mut t_rate, mut lost) = (Rate::new(self.max_kbps), now_us(), 0);
         while !self.quit.load(Relaxed) {
             let now = now_us();
             match self.state() {
@@ -186,7 +199,7 @@ impl Client {
                 },
                 State::Connected => {
                     if now - t_hello > 500_000 { t_hello = now; self.hello() }
-                    if now - t_ping > 200_000 {
+                    if now - t_ping > 50_000 {
                         t_ping = now;
                         let mut p = vec![PING];
                         p.extend(now_us().to_le_bytes());
@@ -194,6 +207,17 @@ impl Client {
                     }
                     let mut a = self.asm.lock().unwrap();
                     self.drain(&mut a, now_us());
+                    let sec = now.saturating_sub(t_rate);
+                    if sec >= WINDOW_US {
+                        t_rate = now;
+                        let rtt = self.rtt_low.swap(u64::MAX, Relaxed);
+                        let w = Window { rtt_us: (rtt != u64::MAX).then_some(rtt), kbps: (self.video_bytes.swap(0, Relaxed) * 8_000 / sec) as u32,
+                                         arrived: std::mem::take(&mut a.arrived), missed: std::mem::take(&mut a.missed), gave_up: a.lost > lost };
+                        lost = a.lost;
+                        drop(a);
+                        rate.update(w, now);
+                        if self.kbps.swap(rate.kbps, Relaxed) != rate.kbps { t_hello = now; self.hello() }
+                    }
                 }
                 _ => {}
             }

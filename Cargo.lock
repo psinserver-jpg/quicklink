@@ -2191,7 +2191,7 @@ dependencies = [
 
 [[package]]
 name = "quicklink"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "anyhow",
  "block2 0.6.2",

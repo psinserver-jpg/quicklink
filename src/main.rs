@@ -12,6 +12,7 @@ mod keymap;
 mod os;
 mod pattern;
 mod proto;
+mod rate;
 mod viewer;
 
 use anyhow::{Context, Result, bail};
