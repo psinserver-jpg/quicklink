@@ -74,6 +74,11 @@ jobs:
           "앱 창 실행 중: $(-not $g.HasExited)"
           Stop-Process $g, $h -ErrorAction SilentlyContinue
           if (-not $ok) { exit 1 }
+      - name: 앱 창에서 클릭으로 연결하는 시험
+        timeout-minutes: 3
+        env:
+          QUICKLINK_EXE: ${{ github.workspace }}\target\release\quicklink.exe
+        run: cargo test --bin quicklink -- --ignored
       - uses: actions/upload-artifact@v4
         if: always()
         with:

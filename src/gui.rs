@@ -90,6 +90,12 @@ fn card(ui: &mut Ui, f: impl FnOnce(&mut Ui)) {
 }
 fn small(ui: &mut Ui, s: &str) { ui.label(RichText::new(s).small().weak()); }
 
+fn exe() -> std::io::Result<std::path::PathBuf> {
+    #[cfg(test)]
+    if let Some(p) = std::env::var_os("QUICKLINK_EXE") { return Ok(p.into()) }
+    std::env::current_exe()
+}
+
 impl Gui {
     /// 허용 여부와 권한에 맞춰 조종받기를 켜고 끈다.
     fn sync(&mut self) {
@@ -112,7 +118,7 @@ impl Gui {
 
     fn connect(&mut self, t: Target, pin: String) {
         let run = || -> anyhow::Result<Conn> {
-            let mut c = Command::new(std::env::current_exe()?);
+            let mut c = Command::new(exe()?);
             c.args(["--view", &t.addr, "--name", &t.name, "--port", &self.opts.port.to_string(), "--pin-stdin"]);
             if !self.cfg.audio { c.arg("--no-audio"); }
             let mut child = c.stdin(Stdio::piped()).stdout(Stdio::piped()).spawn()?;
@@ -296,7 +302,15 @@ impl eframe::App for Gui {
         self.poll();
         ctx.request_repaint_after(Duration::from_millis(300));
     }
-    fn ui(&mut self, ui: &mut Ui, _: &mut eframe::Frame) {
+    fn ui(&mut self, ui: &mut Ui, _: &mut eframe::Frame) { self.body(ui) }
+    fn on_exit(&mut self, _: Option<&eframe::glow::Context>) {
+        if let Some(h) = &self.host { h.stop() }
+        if let Some(c) = &mut self.conn { c.input = None }
+    }
+}
+
+impl Gui {
+    fn body(&mut self, ui: &mut Ui) {
         egui::CentralPanel::default().frame(egui::Frame::central_panel(ui.style()).inner_margin(18.0)).show(ui, |ui| {
             egui::ScrollArea::vertical().show(ui, |ui| {
                 self.remote_ui(ui);
@@ -309,8 +323,82 @@ impl eframe::App for Gui {
             });
         });
     }
-    fn on_exit(&mut self, _: Option<&eframe::glow::Context>) {
-        if let Some(h) = &self.host { h.stop() }
-        if let Some(c) = &mut self.conn { c.input = None }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use egui::{Event, Pos2, RawInput, Rect, Shape};
+
+    fn texts(s: &Shape, out: &mut Vec<(String, Pos2)>) {
+        match s {
+            Shape::Text(t) => out.push((t.galley.text().into(), t.pos + t.galley.size() / 2.0)),
+            Shape::Vec(v) => v.iter().for_each(|s| texts(s, out)),
+            _ => {}
+        }
+    }
+    struct Driver { ctx: egui::Context, g: Gui }
+    impl Driver {
+        fn frame(&mut self, events: Vec<Event>) -> Vec<(String, Pos2)> {
+            self.g.poll();
+            let i = RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(440.0, 900.0))), events, ..Default::default() };
+            let mut o = self.ctx.clone().run_ui(i, |ui| self.g.body(ui));
+            o.textures_delta.clear();
+            let mut v = vec![];
+            o.shapes.iter().for_each(|s| texts(&s.shape, &mut v));
+            v
+        }
+        fn wait(&mut self, want: &str) -> Pos2 {
+            for _ in 0..400 {
+                if let Some(t) = self.frame(vec![]).iter().find(|t| t.0.contains(want)) { return t.1 }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            panic!("'{want}'이(가) 나타나지 않습니다: {:?}", self.frame(vec![]));
+        }
+        fn click(&mut self, what: &str) {
+            let pos = self.wait(what);
+            let b = |pressed| Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+            self.frame(vec![Event::PointerMoved(pos)]);
+            self.frame(vec![b(true)]);
+            self.frame(vec![b(false)]);
+        }
+    }
+
+    /// 목록에서 연결 → 틀린 PIN → 맞는 PIN → 끊기 → PIN 없이 다시 연결.
+    /// 조종 창이 실제로 뜨므로 따로 실행한다: QUICKLINK_EXE와 QUICKLINK_DIR을 지정하고 `cargo test -- --ignored`
+    #[test]
+    #[ignore]
+    fn connect_by_clicking() {
+        assert!(std::env::var_os("QUICKLINK_DIR").is_some(), "사용자 설정을 건드리지 않도록 QUICKLINK_DIR을 지정하세요");
+        let port = 47931;
+        let mut host = Command::new(exe().unwrap()).args(["--host", "--port", "47931", "--pin", "246810", "--test-pattern"]).spawn().unwrap();
+        let mut cfg = Config::load();
+        (cfg.allow_control, cfg.audio) = (false, false);
+        cfg.known.clear();
+        let f = Found { id: vec![7; 8], name: "시험용 컴퓨터".into(), windows: false, version: VERSION, addr: ([127, 0, 0, 1], port).into(), seen_us: 0 };
+        let g = Gui { cfg, opts: HostOpts { port, ..Default::default() }, host: None, host_error: None, perms: vec![], autostart: None, checked_us: 0,
+                      found: Arc::new(Mutex::new(vec![f])), conn: None, ask: None, manual: String::new(), notice: None };
+        let mut d = Driver { ctx: egui::Context::default(), g };
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            d.click("연결");
+            d.wait("PIN 6자리");
+            d.frame(vec![Event::Text("111111".into())]);
+            d.wait("PIN이 맞지 않습니다");
+            d.frame(vec![]);
+            d.frame(vec![Event::Text("246810".into())]);
+            d.wait("조종 중");
+            assert_eq!(d.g.cfg.known.get(&hex(&[7; 8])).map(String::as_str), Some("246810"));
+            d.click("끊기");
+            d.wait("이 컴퓨터");
+            while d.g.conn.is_some() { d.frame(vec![]); std::thread::sleep(Duration::from_millis(20)); }
+            assert!(d.g.notice.is_none(), "{:?}", d.g.notice);
+            d.click("연결");
+            d.wait("조종 중");
+            d.click("끊기");
+            while d.g.conn.is_some() { d.frame(vec![]); std::thread::sleep(Duration::from_millis(20)); }
+        }));
+        if let Some(c) = &mut d.g.conn { let _ = c.child.kill(); }
+        let _ = host.kill();
+        if let Err(e) = r { std::panic::resume_unwind(e) }
     }
 }
