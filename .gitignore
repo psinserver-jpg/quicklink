@@ -1,8 +1,4 @@
-.build/
-.swiftpm/
-client/quicklink
-client/quicklink.exe
-client/dist/
+target/
+dist/
 .DS_Store
 docs/index.bleve/
-host/dist/

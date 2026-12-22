@@ -1,0 +1,6 @@
+# 별도 런타임 설치 없이 실행되게 한다
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]
+
+[env]
+MACOSX_DEPLOYMENT_TARGET = "14.0"

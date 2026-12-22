@@ -2,7 +2,7 @@ name: build
 
 on:
   push:
-    branches: [main]
+    branches: [main, rust]
     tags: ["v*"]
   pull_request:
   workflow_dispatch:
@@ -11,68 +11,113 @@ permissions:
   contents: write
 
 jobs:
-  windows-client:
+  windows:
     runs-on: windows-latest
-    defaults:
-      run:
-        shell: msys2 {0}
+    env:
+      QUICKLINK_DIR: ${{ github.workspace }}\conf
     steps:
       - uses: actions/checkout@v4
-      - uses: msys2/setup-msys2@v2
+      - uses: actions/cache@v4
         with:
-          msystem: UCRT64
-          update: true
-          install: >-
-            mingw-w64-ucrt-x86_64-gcc
-            mingw-w64-ucrt-x86_64-pkgconf
-            mingw-w64-ucrt-x86_64-SDL2
-            mingw-w64-ucrt-x86_64-ffmpeg
-            mingw-w64-ucrt-x86_64-python
-            zip
-      - name: Build
-        run: ./client/build-windows.sh
-      - name: 일반 Windows 환경에서 실행 (MSYS2 경로 없음)
-        shell: pwsh
-        timeout-minutes: 2
-        run: |
-          $env:PATH = "C:\Windows\System32;C:\Windows"
-          $exe = (Resolve-Path client\dist\quicklink.exe).Path
-          $p = Start-Process $exe -ArgumentList '--version' -PassThru -RedirectStandardOutput out.txt -RedirectStandardError err.txt
-          $null = $p.Handle
-          if (-not $p.WaitForExit(20000)) {
-            Get-Process | Where-Object MainWindowTitle | Format-List Name, MainWindowTitle
-            Get-Process -Id $p.Id | Select-Object -ExpandProperty Modules | Select-Object -ExpandProperty FileName
-            $p.Kill(); Write-Error "실행이 멈췄습니다"; exit 1
-          }
-          "exit code: $($p.ExitCode)"; Get-Content out.txt, err.txt
-          if ($p.ExitCode -ne 0 -or -not (Select-String -Quiet 'QuickLink' out.txt)) { exit 1 }
-      - name: 연결 테스트 (자동 검색, PIN, 디코딩)
-        if: always()
+          path: |
+            ~/.cargo/registry
+            target
+          key: win-${{ hashFiles('Cargo.lock') }}
+      - run: cargo test
+      - run: cargo build --release
+      - name: 연결 시험 (인증, 인코딩, 전송, 해독, 화면 내용)
         timeout-minutes: 3
-        run: ./client/tests/run.sh "$PWD/client/dist/quicklink.exe"
+        shell: pwsh
+        run: |
+          $exe = "target\release\quicklink.exe"
+          function Test($name, $hostArgs, $viewArgs, $want) {
+            $h = Start-Process $exe -ArgumentList $hostArgs -PassThru -RedirectStandardError "$name.host.txt" -RedirectStandardOutput "$name.out.txt"
+            Start-Sleep 1
+            $v = Start-Process $exe -ArgumentList $viewArgs -PassThru -RedirectStandardOutput "$name.txt" -RedirectStandardError "$name.err.txt"
+            $null = $v.Handle
+            if (-not $v.WaitForExit(40000)) { $v.Kill(); $code = "시간 초과" } else { $code = $v.ExitCode }
+            Stop-Process $h -ErrorAction SilentlyContinue
+            "== $name (종료 코드 $code, 기대 $want)"
+            Get-Content "$name.host.txt", "$name.txt", "$name.err.txt" -Encoding utf8 | Select-Object -Last 30
+            if ("$code" -ne "$want") { $script:failed = $true }
+          }
+          Test version "--version" "--version" 0
+          Test pattern "--host --port 47901 --pin 123456 --test-pattern" "--view 127.0.0.1 --port 47901 --pin 123456 --fps 30 --test-pattern --test-frames 90" 0
+          Test loss "--host --port 47902 --pin 123456 --test-pattern --drop 3" "--view 127.0.0.1 --port 47902 --pin 123456 --fps 30 --test-pattern --test-frames 90" 0
+          Test badpin "--host --port 47903 --pin 123456 --test-pattern" "--view 127.0.0.1 --port 47903 --pin 000000 --test-frames 5" 3
+          Test screen "--host --port 47904 --pin 123456" "--view 127.0.0.1 --port 47904 --pin 123456 --fps 30 --test-frames 5" 0
+          if ($failed) { exit 1 }
+      - name: 창 띄우기 시험
+        timeout-minutes: 2
+        shell: pwsh
+        run: |
+          $exe = "target\release\quicklink.exe"
+          $env:QUICKLINK_STATS = "1"
+          $h = Start-Process $exe -ArgumentList "--host --port 47905 --pin 123456 --test-pattern" -PassThru
+          $v = Start-Process $exe -ArgumentList "--view 127.0.0.1 --port 47905 --pin 123456 --fps 30" -PassThru -RedirectStandardOutput view.txt -RedirectStandardError view.err.txt
+          Start-Sleep 8
+          Add-Type -AssemblyName System.Windows.Forms, System.Drawing
+          function Shot($f) {
+            $b = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
+            $i = New-Object System.Drawing.Bitmap $b.Width, $b.Height
+            [System.Drawing.Graphics]::FromImage($i).CopyFromScreen(0, 0, 0, 0, $i.Size)
+            $i.Save("$PWD\$f")
+          }
+          Shot view.png
+          Get-Content view.txt, view.err.txt -Encoding utf8
+          $ok = -not $v.HasExited -and (Select-String -Quiet CONNECTED view.txt)
+          Stop-Process $v -ErrorAction SilentlyContinue
+          $g = Start-Process $exe -PassThru -RedirectStandardError gui.err.txt
+          Start-Sleep 6
+          Shot gui.png
+          Get-Content gui.err.txt -Encoding utf8
+          "앱 창 실행 중: $(-not $g.HasExited)"
+          Stop-Process $g, $h -ErrorAction SilentlyContinue
+          if (-not $ok) { exit 1 }
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: windows-test
+          path: "*.png"
+      - run: Compress-Archive target\release\quicklink.exe quicklink-windows.zip
       - uses: actions/upload-artifact@v4
         with:
           name: quicklink-windows
-          path: client/dist/
-      - name: Zip for release
-        if: startsWith(github.ref, 'refs/tags/')
-        run: cd client/dist && zip -r ../../quicklink-windows.zip .
+          path: target/release/quicklink.exe
       - uses: softprops/action-gh-release@v2
         if: startsWith(github.ref, 'refs/tags/')
         with:
           files: quicklink-windows.zip
 
-  mac-host:
+  mac:
     runs-on: macos-latest
+    env:
+      QUICKLINK_DIR: ${{ github.workspace }}/conf
     steps:
       - uses: actions/checkout@v4
-      - name: Build
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            target
+          key: mac-${{ hashFiles('Cargo.lock') }}
+      - run: rustup target add x86_64-apple-darwin aarch64-apple-darwin
+      - run: cargo test
+      - run: cargo build --release --target aarch64-apple-darwin --target x86_64-apple-darwin
+      - name: 연결 시험
+        timeout-minutes: 3
         run: |
-          ./host/build-app.sh
-          ditto -c -k --keepParent host/dist/QuickLink.app QuickLink-mac.zip
+          B=target/aarch64-apple-darwin/release/quicklink
+          $B --host --port 47901 --pin 123456 --test-pattern &
+          sleep 1
+          $B --view 127.0.0.1 --port 47901 --pin 123456 --fps 30 --test-pattern --test-frames 90
+          kill %1
+      - run: |
+          cargo run --release --target aarch64-apple-darwin --bin bundle -- target/aarch64-apple-darwin/release/quicklink target/x86_64-apple-darwin/release/quicklink
+          ditto -c -k --keepParent dist/QuickLink.app QuickLink-mac.zip
       - uses: actions/upload-artifact@v4
         with:
-          name: quicklink-mac-host
+          name: quicklink-mac
           path: QuickLink-mac.zip
       - uses: softprops/action-gh-release@v2
         if: startsWith(github.ref, 'refs/tags/')
