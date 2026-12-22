@@ -33,7 +33,13 @@ fn main() {
     proto::now_us();
     match run() {
         Ok(c) => std::process::exit(c),
-        Err(e) => { eprintln!("{e:#}"); std::process::exit(1) }
+        Err(e) => {
+            eprintln!("{e:#}");
+            // 창으로 켰을 때는 콘솔이 없어 오류가 보이지 않는다
+            #[cfg(windows)]
+            if std::env::args().len() == 1 { os::alert(&format!("{e:#}")) }
+            std::process::exit(1)
+        }
     }
 }
 

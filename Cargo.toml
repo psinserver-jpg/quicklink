@@ -6,7 +6,7 @@ publish = false
 default-run = "quicklink"
 
 [dependencies]
-eframe = { version = "0.37", default-features = false, features = ["glow", "default_fonts"] }
+eframe = { version = "0.37", default-features = false, features = ["default_fonts"] }
 winit = "0.30"
 raw-window-handle = "0.6"
 cpal = "0.17"
@@ -20,6 +20,7 @@ if-addrs = "0.14"
 anyhow = "1"
 
 [target.'cfg(target_os = "macos")'.dependencies]
+eframe = { version = "0.37", default-features = false, features = ["glow"] }
 objc2 = "0.6"
 block2 = "0.6"
 dispatch2 = "0.3"
@@ -38,6 +39,9 @@ objc2-quartz-core = "0.3"
 objc2-service-management = "0.3"
 
 [target.'cfg(windows)'.dependencies]
+# OpenGL 드라이버가 없는 PC에서도 창이 뜨도록 DirectX 12로 그린다
+eframe = { version = "0.37", default-features = false, features = ["wgpu_no_default_features"] }
+wgpu = { version = "30.0", default-features = false, features = ["dx12", "wgsl", "std"] }
 windows = { version = "0.62", features = [
   "Win32_Foundation", "Win32_Graphics_Direct3D", "Win32_Graphics_Direct3D_Fxc", "Win32_Graphics_Direct3D11",
   "Win32_Graphics_Dxgi", "Win32_Graphics_Dxgi_Common", "Win32_Graphics_Gdi", "Win32_Media", "Win32_Media_MediaFoundation",

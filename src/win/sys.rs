@@ -73,3 +73,8 @@ pub fn korean_font() -> Option<Vec<u8>> {
     let d = std::env::var("WINDIR").unwrap_or("C:\\Windows".into());
     std::fs::read(format!("{d}\\Fonts\\malgun.ttf")).ok()
 }
+
+pub fn alert(msg: &str) {
+    use windows::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MessageBoxW};
+    unsafe { MessageBoxW(None, &windows::core::HSTRING::from(msg), windows::core::w!("QuickLink"), MB_ICONERROR); }
+}

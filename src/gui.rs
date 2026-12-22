@@ -303,13 +303,17 @@ impl eframe::App for Gui {
         ctx.request_repaint_after(Duration::from_millis(300));
     }
     fn ui(&mut self, ui: &mut Ui, _: &mut eframe::Frame) { self.body(ui) }
-    fn on_exit(&mut self, _: Option<&eframe::glow::Context>) {
-        if let Some(h) = &self.host { h.stop() }
-        if let Some(c) = &mut self.conn { c.input = None }
-    }
+    #[cfg(not(windows))]
+    fn on_exit(&mut self, _: Option<&eframe::glow::Context>) { self.close() }
+    #[cfg(windows)]
+    fn on_exit(&mut self) { self.close() }
 }
 
 impl Gui {
+    fn close(&mut self) {
+        if let Some(h) = &self.host { h.stop() }
+        if let Some(c) = &mut self.conn { c.input = None }
+    }
     fn body(&mut self, ui: &mut Ui) {
         egui::CentralPanel::default().frame(egui::Frame::central_panel(ui.style()).inner_margin(18.0)).show(ui, |ui| {
             egui::ScrollArea::vertical().show(ui, |ui| {
