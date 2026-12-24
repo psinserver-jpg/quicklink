@@ -23,6 +23,7 @@ pub const MOUSE_REL: u8 = 0x11;
 pub const MOUSE_BTN: u8 = 0x12;
 pub const WHEEL: u8 = 0x13;
 pub const KEY: u8 = 0x14;
+pub const LANG: u8 = 0x15;
 // 조종받는 쪽 → 조종하는 쪽
 pub const VIDEO: u8 = 0x80;
 pub const AUDIO: u8 = 0x81;
@@ -137,8 +138,13 @@ pub struct Assembler {
     /// 받은 조각 수와 빠져서 처음 요청한 조각 수(회선 상태 판단용)
     pub arrived: u64,
     pub missed: u64,
+    /// 마지막으로 조각이 온 시각과, 끊겼다가 다시 오기 시작한 시각
+    heard_us: u64,
+    resumed_us: u64,
 }
 
+/// 이만큼 아무 조각도 오지 않으면 손실이 아니라 회선이 멈춘 것으로 본다
+const SILENT_US: u64 = 35_000;
 const NACK_AGAIN_US: u64 = 6_000;
 const TAIL_US: u64 = 3_000;
 const GIVE_UP_US: u64 = 60_000;
@@ -151,6 +157,9 @@ impl Assembler {
     fn tail(&self) -> u64 { TAIL_US.max(self.rtt_us / 2) }
     /// `since`부터 기다린 프레임을 포기할지. 조각이 들어오는 동안은 기다린다.
     fn hopeless(&self, since: u64, last: u64, now: u64) -> bool {
+        // Wi-Fi가 잠깐 멈춘 동안에는 아무것도 오지 않는다. 버리고 새로 받는 것보다 기다리는 편이 빠르다.
+        if now.saturating_sub(self.heard_us) > SILENT_US { return now - since > GIVE_UP_MAX_US }
+        let since = since.max(self.resumed_us).min(now);
         let quiet = GIVE_UP_US / 2 + self.rtt_us * 2;
         now - since > GIVE_UP_MAX_US || now - since > GIVE_UP_US + self.rtt_us * 3 && now.saturating_sub(last) > quiet
     }
@@ -161,6 +170,8 @@ impl Assembler {
         let body = &p[VIDEO_HDR..];
         if count == 0 || count > MAX_CHUNKS || idx >= count || body.len() > CHUNK { return }
         if idx + 1 < count && body.len() != CHUNK { return }
+        if now.saturating_sub(self.heard_us) > SILENT_US { self.resumed_us = now }
+        self.heard_us = now;
         match self.next {
             // 호스트가 다시 시작해 번호가 처음으로 돌아갔으면 새로 맞춘다
             Some(n) if id < n => {
@@ -365,6 +376,8 @@ mod tests {
         a.pop(0).unwrap();
         a.push(&packets(&enc(10, false, 0), 3)[0], 1_000);
         a.missing(1_000);
+        // 다른 조각은 계속 오는데 빠진 것만 오지 않는다
+        for i in 1..10 { a.push(&packets(&enc(10, false, 0), 3)[0], i * 10_000); }
         assert!(a.missing(100_000).1);
         a.push(&packets(&enc(10, false, 0), 4)[0], 100_100);
         assert!(a.pop(100_100).is_none(), "키프레임 전에는 해독하지 않는다");
@@ -394,6 +407,23 @@ mod tests {
         assert_eq!(a.missing(10_000).0.len(), 1);
         assert!(a.missing(45_000).0.is_empty());
         assert_eq!(a.missing(70_000).0.len(), 1);
+    }
+
+    #[test]
+    fn 회선이_잠깐_멈춰도_버리지_않고_이어_받는다() {
+        let mut a = Assembler { rtt_us: 10_000, ..Default::default() };
+        a.push(&packets(&enc(10, true, 0), 1)[0], 0);
+        a.pop(0).unwrap();
+        let d = enc(CHUNK * 4, false, 1);
+        let ps = packets(&d, 2);
+        a.push(&ps[0], 10_000);
+        a.missing(10_000);
+        for t in [60_000, 120_000, 180_000, 240_000] { assert!(!a.missing(t).1, "{t}") } // 230ms 동안 아무것도 안 옴
+        a.push(&ps[1], 241_000);
+        assert!(!a.missing(241_000).1);
+        for p in &ps[2..] { a.push(p, 241_500) }
+        assert_eq!(a.pop(241_500).unwrap().data, d.data);
+        assert_eq!(a.lost, 0);
     }
 
     #[test]

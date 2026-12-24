@@ -39,6 +39,7 @@ impl Injector {
                 let px = |v: i16| (v as i32 * 40) / 120;
                 self.post(CGEvent::new_scroll_wheel_event2(self.src.0.as_deref(), CGScrollEventUnit::Pixel, 2, px(i16_at(p, 3)), px(i16_at(p, 1)), 0));
             }
+            LANG => super::set_korean_input(p[1] != 0),
             KEY => self.key(u16_at(p, 1), p[3] != 0, swap),
             _ => {}
         }

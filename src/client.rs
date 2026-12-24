@@ -80,8 +80,9 @@ impl Client {
         let q = self.frames.0.lock().unwrap();
         let mut q = self.frames.1.wait_timeout_while(q, wait, |q| q.is_empty() && !self.quit.load(Relaxed)).unwrap().0;
         let f = q.pop_front()?;
-        // 해독이 따라가지 못해 밀렸으면 최신 키프레임부터 다시 시작한다
-        if q.len() > 8 {
+        // 회선이 멈췄다 풀리면 여러 장이 한꺼번에 오는데, 해독은 한 장에 1~2ms라 금방 따라잡는다.
+        // 그래도 반 초 넘게 밀렸으면 최신 키프레임부터 다시 시작한다.
+        if q.len() > (self.fps as usize / 2).max(30) {
             q.clear();
             drop(q);
             self.asm.lock().unwrap().reset();

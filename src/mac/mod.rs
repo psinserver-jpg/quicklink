@@ -2,6 +2,7 @@
 mod capture;
 mod codec;
 mod input;
+mod lang;
 mod render;
 mod sys;
 pub use capture::Capture;
@@ -14,3 +15,4 @@ pub use sys::*;
 pub(crate) struct Shared<T>(pub T);
 unsafe impl<T> Send for Shared<T> {}
 unsafe impl<T> Sync for Shared<T> {}
+pub use lang::*;

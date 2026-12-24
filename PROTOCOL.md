@@ -18,6 +18,7 @@
 | 0x12 | MOUSE_BTN | `u8 button(1=L,2=M,3=R, 4·5=옆 버튼), u8 down` |
 | 0x13 | WHEEL | `i16 dx, i16 dy` (한 칸 = 120) |
 | 0x14 | KEY | `u16 usbHidScancode, u8 down` (USB HID usage) |
+| 0x15 | LANG | `u8 korean` Mac 클라이언트가 자기 한/영 상태를 알린다. Mac 호스트만 따라 바꾸고 Windows는 무시한다 |
 
 ## 조종받는 쪽 → 조종하는 쪽
 | type | 이름 | 내용 |

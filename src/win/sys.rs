@@ -78,3 +78,8 @@ pub fn alert(msg: &str) {
     use windows::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MessageBoxW};
     unsafe { MessageBoxW(None, &windows::core::HSTRING::from(msg), windows::core::w!("QuickLink"), MB_ICONERROR); }
 }
+
+// 한/영 상태 맞추기는 Mac끼리만 한다. Windows의 한/영 키는 키 그대로 전달된다.
+pub fn korean_input() -> Option<bool> { None }
+pub fn on_input_change(_: Box<dyn Fn()>) {}
+pub fn idle(d: std::time::Duration) { std::thread::sleep(d) }

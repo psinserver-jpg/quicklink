@@ -3,6 +3,7 @@ use crate::client::{Found, discover_once, discovery_socket};
 use crate::config::{Config, hex, random_pin};
 use crate::host::{Host, HostOpts};
 use crate::proto::{VERSION, now_us};
+use crate::update::{PAGE, Status, Updater};
 use crate::{EXIT_ENDED, EXIT_LOCKED, EXIT_NO_ANSWER, EXIT_PIN, os};
 use eframe::egui::{self, Align, Color32, FontId, Layout, RichText, Ui, vec2};
 use std::io::{BufRead, Write};
@@ -31,6 +32,8 @@ struct Gui {
     ask: Option<(Target, String)>,
     manual: String,
     notice: Option<(String, bool)>, // (내용, 오류인지)
+    updater: Updater,
+    auto_update: Arc<AtomicBool>,
 }
 
 #[derive(Clone, PartialEq)]
@@ -60,7 +63,10 @@ pub fn run(cfg: Config, opts: HostOpts) -> anyhow::Result<i32> {
                 std::thread::sleep(Duration::from_millis(400));
             }
         });
-        Ok(Box::new(Gui { cfg, opts, host: None, host_error: None, perms: os::permissions(), autostart: os::autostart(), checked_us: 0, found,
+        let auto_update = Arc::new(AtomicBool::new(cfg.auto_update));
+        let au = auto_update.clone();
+        let updater = Updater::start(move || au.load(Relaxed));
+        Ok(Box::new(Gui { updater, auto_update, cfg, opts, host: None, host_error: None, perms: os::permissions(), autostart: os::autostart(), checked_us: 0, found,
                           conn: None, ask: None, manual: String::new(), notice: None }))
     })).map_err(|e| anyhow::anyhow!("창을 열 수 없습니다: {e}"))?;
     Ok(0)
@@ -169,6 +175,37 @@ impl Gui {
             _ => Some((if was_ok { "조종 창이 예기치 않게 닫혔습니다." } else { "조종 창을 열지 못했습니다." }.into(), true)),
         };
         if !keep { self.ask = None }
+    }
+
+    fn install(&mut self, file: &std::path::Path) {
+        // 새 앱이 같은 포트를 쓸 수 있게 먼저 닫는다
+        if let Some(h) = self.host.take() { h.stop() }
+        match crate::update::install(file) {
+            // 창이 닫히기를 기다리면 그 사이 한 번 더 설치하려 들 수 있어 바로 끝낸다
+            Ok(()) => std::process::exit(0),
+            Err(e) => self.updater.failed(format!("{e:#}")),
+        }
+    }
+
+    /// 아무도 연결하지 않았을 때만 저절로 바꾼다.
+    fn auto_install(&mut self) {
+        let idle = self.conn.is_none() && self.ask.is_none() && self.host.as_ref().is_none_or(|h| h.client().is_none());
+        if self.cfg.auto_update && idle && let Status::Ready { file, silent: true, .. } = self.updater.status() { self.install(&file) }
+    }
+
+    fn update_ui(&mut self, ui: &mut Ui) {
+        match self.updater.status() {
+            Status::None => {}
+            Status::Downloading(v) => { ui.horizontal(|ui| { ui.spinner(); ui.label(format!("새 버전 {v} 받는 중…")); }); }
+            Status::Ready { version, file, silent } => card(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(format!("새 버전 {version}")).strong());
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| if ui.button("지금 업데이트").clicked() { self.install(&file) });
+                });
+                small(ui, if silent { "연결이 끝나면 저절로 바뀝니다." } else { "이번에는 업데이트한 뒤 화면 녹화와 손쉬운 사용 권한을 다시 허용해야 합니다." });
+            }),
+            Status::Failed(e) => { ui.colored_label(RED, format!("업데이트하지 못했습니다: {e}")); ui.hyperlink_to("직접 받기", PAGE); }
+        }
     }
 
     fn remote_ui(&mut self, ui: &mut Ui) {
@@ -291,6 +328,11 @@ impl Gui {
                 if let Err(e) = os::set_autostart(*on) { self.notice = Some((format!("자동 실행을 바꾸지 못했습니다: {e}"), true)) }
                 self.autostart = os::autostart();
             }
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                if ui.checkbox(&mut self.cfg.auto_update, "자동 업데이트").changed() { ch = true; self.auto_update.store(self.cfg.auto_update, Relaxed) }
+                if ui.button("지금 확인").clicked() { self.updater.check() }
+            });
             if ch { self.cfg.save() }
         });
     }
@@ -300,6 +342,7 @@ impl eframe::App for Gui {
     fn logic(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
         self.sync();
         self.poll();
+        self.auto_install();
         ctx.request_repaint_after(Duration::from_millis(300));
     }
     fn ui(&mut self, ui: &mut Ui, _: &mut eframe::Frame) { self.body(ui) }
@@ -317,13 +360,14 @@ impl Gui {
     fn body(&mut self, ui: &mut Ui) {
         egui::CentralPanel::default().frame(egui::Frame::central_panel(ui.style()).inner_margin(18.0)).show(ui, |ui| {
             egui::ScrollArea::vertical().show(ui, |ui| {
+                self.update_ui(ui);
                 self.remote_ui(ui);
                 ui.add_space(14.0);
                 self.local_ui(ui);
                 ui.add_space(10.0);
                 self.settings_ui(ui);
                 ui.add_space(6.0);
-                small(ui, &format!("QuickLink {}", env!("CARGO_PKG_VERSION")));
+                small(ui, &format!("QuickLink {}", crate::update::VERSION));
             });
         });
     }
@@ -380,7 +424,7 @@ mod tests {
         (cfg.allow_control, cfg.audio) = (false, false);
         cfg.known.clear();
         let f = Found { id: vec![7; 8], name: "시험용 컴퓨터".into(), windows: false, version: VERSION, addr: ([127, 0, 0, 1], port).into(), seen_us: 0 };
-        let g = Gui { cfg, opts: HostOpts { port, ..Default::default() }, host: None, host_error: None, perms: vec![], autostart: None, checked_us: 0,
+        let g = Gui { updater: Updater::start(|| false), auto_update: Default::default(), cfg, opts: HostOpts { port, ..Default::default() }, host: None, host_error: None, perms: vec![], autostart: None, checked_us: 0,
                       found: Arc::new(Mutex::new(vec![f])), conn: None, ask: None, manual: String::new(), notice: None };
         let mut d = Driver { ctx: egui::Context::default(), g };
         let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {

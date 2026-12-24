@@ -20,7 +20,7 @@ pub struct ViewOpts { pub addr: SocketAddr, pub pin: String, pub kbps: u32, pub 
     /// 표준 입력이 닫히면 함께 닫는다(앱 창이 띄운 경우)
     pub follow_stdin: bool }
 
-enum Ev { Quit, Title(String), State(State), Key(u16, bool) }
+enum Ev { Quit, Lang, Title(String), State(State), Key(u16, bool) }
 
 /// 비율을 지키며 가운데에 맞춘 (x, y, 너비, 높이)
 pub fn fit(pw: f64, ph: f64, w: f64, h: f64) -> (f64, f64, f64, f64) {
@@ -61,12 +61,14 @@ pub fn run(o: ViewOpts) -> Result<i32> {
     let el = EventLoop::<Ev>::with_user_event().build()?;
     let proxy = el.create_proxy();
     os::install_key_hook(Box::new(move |k, d| { let _ = proxy.send_event(Ev::Key(k, d)); }));
+    let proxy = el.create_proxy();
+    os::on_input_change(Box::new(move || { let _ = proxy.send_event(Ev::Lang); }));
     if o.follow_stdin {
         let p = el.create_proxy();
         std::thread::spawn(move || { let _ = std::io::copy(&mut std::io::stdin(), &mut std::io::sink()); let _ = p.send_event(Ev::Quit); });
     }
     let mut app = App { proxy: el.create_proxy(), o, win: None, client: None, size: Default::default(), video: Default::default(),
-                        held: BTreeSet::new(), locked: false, show_cursor: false, acc: (0.0, 0.0), exit: 0, thread: None, _awake: os::KeepAwake::new() };
+                        held: BTreeSet::new(), locked: false, show_cursor: false, focused: true, acc: (0.0, 0.0), exit: 0, thread: None, _awake: os::KeepAwake::new() };
     el.run_app(&mut app)?;
     if let Some(c) = &app.client {
         for k in app.held.iter() { c.send(&key_packet(*k, false)) }
@@ -86,6 +88,7 @@ struct App {
     held: BTreeSet<u16>,
     locked: bool,
     show_cursor: bool,
+    focused: bool,
     acc: (f64, f64),
     exit: i32,
     thread: Option<std::thread::JoinHandle<()>>,
@@ -138,6 +141,12 @@ impl App {
         self.send(&key_packet(k, down));
     }
 
+    /// 이 Mac의 한/영 상태를 상대 Mac에 맞춘다. 어떤 키로 바꾸든 결과가 같아진다.
+    fn lang(&self) {
+        if !self.focused { return }
+        if let Some(k) = os::korean_input() { self.send(&[LANG, k as u8]) }
+    }
+
     fn quit(&mut self, el: &ActiveEventLoop, code: i32) { self.exit = code; el.exit() }
 }
 
@@ -174,6 +183,7 @@ impl ApplicationHandler<Ev> for App {
     fn user_event(&mut self, el: &ActiveEventLoop, e: Ev) {
         match e {
             Ev::Quit => el.exit(),
+            Ev::Lang => self.lang(),
             Ev::Title(t) => if let Some(w) = &self.win {
                 w.set_title(&format!("{t} | Ctrl+Alt+Shift + M: 마우스 잠금{} F: 전체 화면 Q: 종료", if self.locked { " 해제" } else { "" }));
             },
@@ -181,7 +191,7 @@ impl ApplicationHandler<Ev> for App {
             Ev::State(s) => {
                 self.cursor();
                 match s {
-                    State::Connected => { println!("CONNECTED"); let _ = std::io::Write::flush(&mut std::io::stdout()); }
+                    State::Connected => { println!("CONNECTED"); let _ = std::io::Write::flush(&mut std::io::stdout()); self.lang() }
                     State::Connecting => { self.held.clear(); if self.locked { self.lock(false) } }
                     State::WrongPin => self.quit(el, EXIT_PIN),
                     State::Locked => self.quit(el, EXIT_LOCKED),
@@ -195,7 +205,8 @@ impl ApplicationHandler<Ev> for App {
         match e {
             WindowEvent::CloseRequested => el.exit(),
             WindowEvent::Resized(s) => self.size.store(pack(s.width, s.height), Relaxed),
-            WindowEvent::Focused(false) => { self.release(); if self.locked { self.lock(false) } }
+            WindowEvent::Focused(true) => { self.focused = true; self.lang() }
+            WindowEvent::Focused(false) => { self.focused = false; self.release(); if self.locked { self.lock(false) } }
             WindowEvent::KeyboardInput { event, is_synthetic: false, .. } => {
                 let hid = match (&event.logical_key, event.physical_key) {
                     (Key::Named(NamedKey::HangulMode), _) => Some(144), // 한/영

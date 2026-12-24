@@ -77,6 +77,8 @@ pub struct Host {
     pub frames: AtomicU64,
     pub bytes: AtomicU64,
     swap: AtomicBool,
+    /// Mac에서 Mac을 조종하는 중. 키 배열이 같으므로 맞바꾸지 않는다.
+    same_keys: AtomicBool,
     quit: AtomicBool,
     capture_broken: AtomicBool,
     error: Mutex<Option<String>>,
@@ -89,6 +91,7 @@ impl Host {
         let h = Arc::new(Self {
             net: Mutex::new(Net { pin: opts.pin.clone(), ..Default::default() }),
             swap: opts.swap_ctrl_cmd.into(),
+            same_keys: false.into(),
             sock, opts,
             session: Mutex::new(None),
             wake: Default::default(),
@@ -198,6 +201,7 @@ impl Host {
                 }
                 if n.displaced == Some(from) { n.displaced = None }
                 n.client = Some(from);
+                self.same_keys.store(false, Relaxed);
                 n.hello_us = now;
                 n.want = None;
                 n.history.clear();
@@ -262,8 +266,9 @@ impl Host {
                 drop(n);
                 self.poke();
             }
-            MOUSE_ABS..=KEY => {
+            MOUSE_ABS..=LANG => {
                 drop(n);
+                if p[0] == LANG && cfg!(target_os = "macos") { self.same_keys.store(true, Relaxed) }
                 let _ = input.send(p.to_vec());
             }
             _ => {}
@@ -271,6 +276,7 @@ impl Host {
     }
 
     // ---- 입력 주입 ----
+    fn swapped(&self) -> bool { self.swap.load(Relaxed) && !self.same_keys.load(Relaxed) }
     fn input_loop(&self, rx: mpsc::Receiver<Vec<u8>>) {
         let mut inj = os::Injector::new();
         let mut held: HashSet<Vec<u8>> = HashSet::new();
@@ -278,7 +284,7 @@ impl Host {
             let r = rx.recv_timeout(Duration::from_millis(300));
             if self.client().is_none() {
                 // 연결이 끊기면 눌린 채로 남은 키와 버튼을 뗀다
-                for k in held.drain() { inj.handle(&k, self.swap.load(Relaxed)) }
+                for k in held.drain() { inj.handle(&k, self.swapped()) }
                 continue;
             }
             let Ok(p) = r else { continue };
@@ -289,8 +295,8 @@ impl Host {
                 _ => None,
             };
             if let Some((k, down)) = up { if down { held.insert(k); } else { held.remove(&k); } }
-            let min = match p[0] { KEY => 4, MOUSE_BTN => 3, _ => 5 };
-            if p.len() >= min && !self.opts.pattern { inj.handle(&p, self.swap.load(Relaxed)) }
+            let min = match p[0] { KEY => 4, MOUSE_BTN => 3, LANG => 2, _ => 5 };
+            if p.len() >= min && !self.opts.pattern { inj.handle(&p, self.swapped()) }
         }
     }
 

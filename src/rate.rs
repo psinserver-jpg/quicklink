@@ -14,6 +14,8 @@ pub struct Rate {
     /// 아직 한 번도 막힌 적이 없으면 빠르게 올린다
     probing: bool,
     down_us: u64,
+    /// 왕복 시간이 늘어난 채로 이어진 구간 수
+    slow: u32,
     /// 구간별 가장 짧은 왕복 시간. 최근 값 중 최소를 쌓인 패킷이 없을 때의 값으로 본다.
     base: VecDeque<u64>,
 }
@@ -21,7 +23,7 @@ pub struct Rate {
 pub struct Window { pub rtt_us: Option<u64>, pub kbps: u32, pub arrived: u64, pub missed: u64, pub gave_up: bool }
 
 impl Rate {
-    pub fn new(max: u32) -> Self { Self { max, kbps: START.min(max), probing: true, down_us: 0, base: VecDeque::new() } }
+    pub fn new(max: u32) -> Self { Self { max, kbps: START.min(max), probing: true, down_us: 0, slow: 0, base: VecDeque::new() } }
 
     pub fn update(&mut self, w: Window, now: u64) {
         let mut queue = 0;
@@ -30,16 +32,19 @@ impl Rate {
             if self.base.len() > 120 { self.base.pop_front(); }
             queue = r - self.base.iter().min().unwrap();
         }
+        self.slow = if queue > 20_000 { self.slow + 1 } else { 0 };
+        // Wi-Fi가 한 번 멈춘 것과 회선이 계속 밀리는 것을 구분한다
+        let congested = self.slow >= 2 || queue > 150_000;
         let total = w.arrived + w.missed;
         let lossy = total > 40 && w.missed * 100 > total * 6;
-        if queue > 20_000 || lossy || w.gave_up {
+        if congested || lossy || w.gave_up {
             self.probing = false;
             if now - self.down_us < 500_000 && self.down_us != 0 { return }
             self.down_us = now;
             // 실제로 통과한 양보다 조금 낮춰 쌓인 패킷이 빠지게 한다
             let real = w.kbps.max(self.kbps / 2).min(self.kbps);
             self.kbps = (real / 5 * 4).max(MIN.min(self.max));
-        } else if w.kbps > self.kbps / 2 {
+        } else if self.slow == 0 && w.kbps > self.kbps / 2 {
             // 화면이 멈춰 보낼 것이 적을 때는 회선의 여유를 알 수 없으므로 그대로 둔다
             if self.probing { self.kbps = (self.kbps / 2 * 3).min(self.max) }
             else if now - self.down_us > 2_000_000 { self.kbps = (self.kbps + self.kbps / 25).min(self.max) }

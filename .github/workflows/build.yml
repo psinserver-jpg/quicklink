@@ -90,15 +90,10 @@ jobs:
         with:
           name: windows-test
           path: "*.png"
-      - run: Compress-Archive target\release\quicklink.exe quicklink-windows.zip
       - uses: actions/upload-artifact@v4
         with:
           name: quicklink-windows
           path: target/release/quicklink.exe
-      - uses: softprops/action-gh-release@v2
-        if: startsWith(github.ref, 'refs/tags/')
-        with:
-          files: quicklink-windows.zip
 
   mac:
     runs-on: macos-latest
@@ -130,7 +125,30 @@ jobs:
         with:
           name: quicklink-mac
           path: QuickLink-mac.zip
-      - uses: softprops/action-gh-release@v2
-        if: startsWith(github.ref, 'refs/tags/')
+
+  # v1.2.3 태그를 올리면 두 앱과 update.json을 한꺼번에 공개한다. 켜져 있는 앱들이 이것을 보고 업데이트한다.
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [windows, mac]
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      TAG: ${{ github.ref_name }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
         with:
-          files: QuickLink-mac.zip
+          pattern: quicklink-*
+          merge-multiple: true
+          path: out
+      - run: |
+          v=${TAG#v}
+          grep -qx "version = \"$v\"" Cargo.toml || { echo "태그와 Cargo.toml의 버전이 다릅니다"; exit 1; }
+          cd out
+          zip quicklink-windows.zip quicklink.exe
+          h() { sha256sum "$1" | cut -d' ' -f1; }
+          printf '{"version":"%s","sha256":{"QuickLink-mac.zip":"%s","quicklink.exe":"%s"}}\n' "$v" "$(h QuickLink-mac.zip)" "$(h quicklink.exe)" | tee update.json
+          # 파일을 모두 올린 뒤에 공개한다
+          gh release create "$TAG" --draft --title "QuickLink $v" --generate-notes QuickLink-mac.zip quicklink.exe quicklink-windows.zip update.json
+          gh release edit "$TAG" --draft=false --latest

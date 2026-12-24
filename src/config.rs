@@ -15,6 +15,8 @@ pub struct Config {
     pub allow_control: bool,
     #[serde(default = "yes")]
     pub audio: bool,
+    #[serde(default = "yes")]
+    pub auto_update: bool,
     #[serde(default = "bitrate")]
     pub bitrate_mbps: u32,
     /// 0 = 모니터 주사율에 맞춤
@@ -54,7 +56,7 @@ impl Config {
                 && c.host_id.len() == 8 && c.pin.len() == 6 { return c }
         }
         let c = Config { pin: random_pin(), host_id: random::<8>().to_vec(), swap_ctrl_cmd: false, allow_control: true,
-                         audio: true, bitrate_mbps: bitrate(), fps: 0, known: BTreeMap::new() };
+                         audio: true, auto_update: true, bitrate_mbps: bitrate(), fps: 0, known: BTreeMap::new() };
         c.save();
         c
     }

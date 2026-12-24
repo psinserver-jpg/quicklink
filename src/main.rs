@@ -13,6 +13,7 @@ mod os;
 mod pattern;
 mod proto;
 mod rate;
+mod update;
 mod viewer;
 
 use anyhow::{Context, Result, bail};
@@ -86,7 +87,7 @@ fn run() -> Result<i32> {
         host::log(&format!("연결을 기다리는 중 (UDP {port})"));
         let (mut f, mut b) = (0, 0);
         loop {
-            std::thread::sleep(std::time::Duration::from_secs(2));
+            os::idle(std::time::Duration::from_secs(2));
             let (nf, nb) = (h.frames.load(std::sync::atomic::Ordering::Relaxed), h.bytes.load(std::sync::atomic::Ordering::Relaxed));
             if h.client().is_some() { host::log(&format!("{} fps, {:.1} Mbps", (nf - f) / 2, (nb - b) as f64 * 4.0 / 1e6)) }
             (f, b) = (nf, nb);
